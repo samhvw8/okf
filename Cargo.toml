@@ -1,0 +1,28 @@
+[package]
+name = "okf"
+version = "0.1.0"
+edition = "2024"
+description = "Read an OKF bundle the cheap way: a budgeted map, ranked section search, one-section reads, and log access without reading log.md"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+rust-stemmers = "1"
+serde_json = "1"
+walkdir = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rayon = "1"
+aho-corasick = "1"
+rustc-hash = "2"
+memmap2 = "0.9"
+smallvec = "1"
+mimalloc = "0.1"
+saphyr-parser = "0.4"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
