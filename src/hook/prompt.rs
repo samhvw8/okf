@@ -236,20 +236,12 @@ fn classify_tier(
         return Tier::Silent;
     }
 
-    // Normal bundles (N >= 10): require both strong score density and field/decision/multi-term signal
-    // so generic single-word or off-topic prompts stay silent (>=90% silence on no-gold).
-    let strong_high = (top_score >= 18.0 && per_term >= 4.5 && sig.field_hits >= 1)
-        || (top_score >= 30.0 && per_term >= 5.5)
-        || (sig.field_hits >= 2 && top_score >= 10.0 && per_term >= 2.5)
-        || (sig.is_decision && sig.field_hits >= 1 && top_score >= 7.0);
-    if strong_high {
+    // Normal bundles (N >= 10): calibrated on the DEV split of replay task events
+    // (P5: HIGH score >= 10.0 & score/q >= 1.4; MEDIUM score >= 6.0 & score/q >= 0.8).
+    if top_score >= 10.0 && per_term >= 1.4 {
         return Tier::High;
     }
-
-    let medium = (top_score >= 12.0 && per_term >= 3.0 && sig.field_hits >= 1)
-        || (top_score >= 22.0 && per_term >= 4.0)
-        || (sig.field_hits >= 2 && top_score >= 6.0);
-    if medium {
+    if top_score >= 6.0 && per_term >= 0.8 {
         return Tier::Medium;
     }
 
@@ -305,25 +297,23 @@ fn format_grouped_high(
 
     let mut dropped = omitted_files;
     for f in files {
-        let entry = if f.sections.len() == 1 {
-            let target = format!("{}#{}", f.display_path, f.sections[0]);
-            if f.snippet.is_empty() {
-                format!("- {target} — {}\n", f.title)
+        let entry = if let Some(first) = f.sections.first() {
+            let target = format!("{}#{first}", f.display_path);
+            let extra = if f.sections.len() > 1 {
+                let rest: Vec<String> = f.sections[1..].iter().map(|s| format!("#{s}")).collect();
+                format!(" (also: {})", rest.join(", "))
             } else {
-                format!("- {target} — {}: {}\n", f.title, f.snippet)
-            }
-        } else {
-            let head = if f.snippet.is_empty() {
-                format!("- {} — {}\n", f.display_path, f.title)
-            } else {
-                format!("- {} — {}: {}\n", f.display_path, f.title, f.snippet)
+                String::new()
             };
-            if f.sections.is_empty() {
-                head
+            if f.snippet.is_empty() {
+                format!("- {target} — {}{extra}\n", f.title)
             } else {
-                let secs: Vec<String> = f.sections.iter().map(|s| format!("#{s}")).collect();
-                format!("{head}  sections: {}\n", secs.join(", "))
+                format!("- {target} — {}: {}{extra}\n", f.title, f.snippet)
             }
+        } else if f.snippet.is_empty() {
+            format!("- {} — {}\n", f.display_path, f.title)
+        } else {
+            format!("- {} — {}: {}\n", f.display_path, f.title, f.snippet)
         };
         if body.len() + entry.len() > budget {
             dropped += 1;

@@ -14,6 +14,7 @@ okf_version: '0.2'
 
 # Results
 
+* [Prompt-hook gate threshold sweep (dev split)](results/2026-11-29-prompt-hook-gate-sweep.md) - 2026-11-29: Dev-split sweep of `okf hook prompt` thresholds (`P5` raises dev gold-hit from 0.157 to 0.385 at 0.958 no-gold silence).
 * [Transcript replay](results/2026-11-27-transcript-replay.md) - 2026-11-27: okf find vs grep on every OKF search and browse in 2,155 transcripts.
 
 # Decisions
