@@ -12,9 +12,12 @@ pub struct Meta {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub keywords: Vec<String>,
+    pub aliases: Vec<String>,
     pub kind: String,
     pub status: String,
     pub applies_to: Vec<String>,
+    pub covers: Vec<String>,
     pub superseded_by: String,
     pub stale_after: String,
     /// YYYY-MM-DD or YYYY-MM date from filename prefix or frontmatter (verified/generated).
@@ -698,8 +701,17 @@ fn parse_meta(fm: &str) -> Meta {
     if let Some(v) = val.get("tags") {
         m.tags = yv_str_list(v);
     }
+    if let Some(v) = val.get("keywords") {
+        m.keywords = yv_str_list(v);
+    }
+    if let Some(v) = val.get("aliases") {
+        m.aliases = yv_str_list(v);
+    }
     if let Some(v) = val.get("applies_to") {
         m.applies_to = yv_str_list(v);
+    }
+    if let Some(v) = val.get("covers") {
+        m.covers = yv_str_list(v);
     }
     let mut gen_date = String::new();
     let mut ver_date = String::new();

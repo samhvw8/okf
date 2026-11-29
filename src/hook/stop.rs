@@ -1,14 +1,17 @@
-//! okf-stop.sh in Rust: the Stop hook. Blocks a stop once when this session changed a
-//! repo that has a bundle and the bundle did not change after that work. The rules and
-//! the output match the bash hook (its header gives the reasons). No jq is needed.
+//! `okf hook stop`: Stop hook for Claude Code and agy.
+//! Blocks a stop once when this session changed a repo that has a bundle and the bundle
+//! did not change after that work, or when a new concept is missing from its index.
 
-use super::{first_object, git, jq_text, steps_aside, strip_last, values};
+use super::{
+    HookFormat, field_any, file_mtime, first_object, git, is_agent_ops_worker, load_baseline,
+    load_no_update, now_epoch, parse_upkeep_config, read_git_head_fast, repo_hash,
+    safe_session_id, state_root, steps_aside, strip_last, values,
+};
 use anyhow::{Result, anyhow};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One tool call of this session that names paths, with its start and end (epoch seconds).
 struct Use {
@@ -26,37 +29,106 @@ const EXCLUDE_PATTERNS: [&str; 4] = [
     r" (.*/)?(CLAUDE|SKILL|AGENTS|README|CHANGELOG)\.md$",
     r" (.*/)?rules/[^/]+\.md$",
     r" (.*/)?\.claude/",
-    r" (.*/)?(uv\.lock|poetry\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|mise\.lock)$",
+    r" (.*/)?(uv\.lock|poetry\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|mise\.lock|flake\.lock)$",
 ];
 
-pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
-    let fields = first_object(input).unwrap_or_default();
-    let text_of = |k: &str| jq_text(fields.get(k));
-    let active = text_of("stop_hook_active") == "true";
-    let session = text_of("session_id");
-    let transcript = text_of("transcript_path");
-    let cwd = text_of("cwd");
-    if active || session.is_empty() {
-        return Ok(Vec::new());
+/// Default ignore globs: fonts, logs, lockfiles, and binaries/media/archives.
+const DEFAULT_IGNORE_GLOBS: &[&str] = &[
+    "**/*.woff",
+    "**/*.woff2",
+    "**/*.ttf",
+    "**/*.otf",
+    "**/*.eot",
+    "**/*.log",
+    "**/*.lock",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.jpeg",
+    "**/*.gif",
+    "**/*.webp",
+    "**/*.ico",
+    "**/*.bmp",
+    "**/*.pdf",
+    "**/*.mp3",
+    "**/*.mp4",
+    "**/*.wav",
+    "**/*.mov",
+    "**/*.webm",
+    "**/*.zip",
+    "**/*.tar",
+    "**/*.gz",
+    "**/*.tgz",
+    "**/*.bz2",
+    "**/*.xz",
+    "**/*.7z",
+    "**/*.wasm",
+    "**/*.so",
+    "**/*.dylib",
+    "**/*.dll",
+    "**/*.exe",
+    "**/*.o",
+    "**/*.a",
+    "**/*.pyc",
+    "**/*.class",
+    "**/*.jar",
+    "**/*.bin",
+    "**/*.dmg",
+    "**/*.sqlite",
+    "**/*.db",
+];
+
+fn matches_ignore(path: &str, custom_globs: &[String]) -> bool {
+    for g in DEFAULT_IGNORE_GLOBS {
+        if crate::gate::glob_match(g, path) {
+            return true;
+        }
     }
-    if steps_aside(&cwd, None, "okf-stop.sh", no_step_aside) {
-        return Ok(Vec::new());
+    for g in custom_globs {
+        if crate::gate::glob_match(g, path) {
+            return true;
+        }
+        // Also match bare filename globs like "*.generated.rs" against nested paths.
+        if !g.contains('/') {
+            let nested = format!("**/{g}");
+            if crate::gate::glob_match(&nested, path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u8>> {
+    let fields = first_object(input).unwrap_or_default();
+    let active = field_any(&fields, &["stop_hook_active", "continuationActive"]) == "true";
+    let session = field_any(&fields, &["session_id", "conversationId"]);
+    let transcript = field_any(&fields, &["transcript_path", "transcriptPath"]);
+    let mut cwd = field_any(&fields, &["cwd"]);
+    if cwd.is_empty() && format == HookFormat::Agy {
+        if let Some(arr) = fields.get("workspacePaths").and_then(|v| v.as_array()) {
+            if let Some(first) = arr.first().and_then(|v| v.as_str()) {
+                cwd = first.to_string();
+            }
+        }
+    }
+    if active || session.is_empty() {
+        return Ok(allow_output(format));
+    }
+    if format == HookFormat::Claude && steps_aside(&cwd, None, "okf-stop.sh", no_step_aside) {
+        return Ok(allow_output(format));
     }
 
-    let safe_session = if session.contains('/') || session.contains('\\') || session.contains("..") || session == "." {
-        format!("s-{}", &sha1_hex(session.as_bytes())[..16])
-    } else {
-        session
-    };
-    let tmp = std::env::var("TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".to_string());
-    let state = format!("{tmp}/okf-stop/{safe_session}");
+    let safe_session = safe_session_id(&session);
+    let state = format!("{}/{safe_session}", state_root());
     std::fs::create_dir_all(&state).map_err(|e| anyhow!("okf hook stop: cannot create {state}: {e}"))?;
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let now = now_epoch();
     let home = std::env::var("HOME").unwrap_or_default();
 
-    // Session start and this session's calls: from the transcript, else the cwd any time.
-    let (since, since_epoch, calls) = if Path::new(&transcript).is_file() {
+    // Session start and this session's calls: from Claude transcript if present (Claude format),
+    // else cwd any time (baseline narrows it).
+    let use_transcript = format == HookFormat::Claude && !transcript.is_empty() && Path::new(&transcript).is_file();
+    let (since, since_epoch, calls) = if use_transcript {
         let text = read_transcript(&transcript);
         let (since, since_epoch) = first_timestamp(&text);
         let calls = transcript_calls(&text, now, &home);
@@ -105,62 +177,239 @@ pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow!("okf hook stop: bad exclude pattern: {e}"))?;
 
+    let worker_pane = is_agent_ops_worker();
     let mut report = String::new();
+    let mut any_unindexed = false;
+
     for r in &root_names {
         if r.is_empty() {
             continue;
         }
+        let bundle_dir = Path::new(r).join(".okf");
+        let upkeep = parse_upkeep_config(&bundle_dir);
+        if !upkeep.enforced {
+            continue;
+        }
+        if upkeep.owner == "lead" && worker_pane {
+            continue;
+        }
+
         let spans: Vec<(i64, i64)> = windows.iter().filter(|w| &w.0 == r).map(|w| (w.1, w.2)).collect();
-        // The marker holds the newest change already reported for this root.
-        let marker = format!("{state}/{}", &sha1_hex(r.as_bytes())[..16]);
+        let rhash = repo_hash(r);
+        let marker = format!("{state}/{rhash}");
         let mark = read_mark(&marker);
 
-        let mut timed = session_changes(r, since_epoch);
-        if !since.is_empty() {
+        let baseline = load_baseline(&session, r);
+        let no_update = load_no_update(r);
+
+        // Determine effective start epoch for uncommitted file scan.
+        let eff_since = match &baseline {
+            Some(b) => since_epoch.max(b.started_at),
+            None => since_epoch,
+        };
+
+        let mut timed = session_changes(r, eff_since);
+        if let Some(b) = &baseline {
+            // Filter out files that were already dirty at session start with the same or older mtime.
+            timed.retain(|(t, p)| match b.dirty.get(p) {
+                Some(&base_t) => *t > base_t,
+                None => true,
+            });
+            // Commits made after baseline.head.
+            if !b.head.is_empty() {
+                let cur_head = read_git_head_fast(r);
+                if !cur_head.is_empty() && cur_head != b.head {
+                    timed.extend(git_log_range_changes(r, &b.head));
+                }
+            } else if !since.is_empty() {
+                timed.extend(git_log_changes(r, &since));
+            }
+        } else if !since.is_empty() {
             timed.extend(git_log_changes(r, &since));
         }
+
+        // Apply transcript-window filter (when transcript is present) and ignore filters.
         let timed: Vec<(i64, String)> = timed
             .into_iter()
-            .filter(|(t, _)| spans.iter().any(|(s, e)| *t >= *s - 2 && *t <= *e + 2))
-            .filter(|(_, p)| !excludes.iter().any(|re| re.is_match(&format!(" {p}"))))
+            .filter(|(t, _)| !use_transcript || spans.iter().any(|(s, e)| *t >= *s - 2 && *t <= *e + 2))
+            .filter(|(_, p)| {
+                p.starts_with(".okf/")
+                    || (!excludes.iter().any(|re| re.is_match(&format!(" {p}")))
+                        && !matches_ignore(p, &upkeep.ignore))
+            })
             .collect();
 
-        // A change counts only if it is newer than the latest bundle change and the last report.
-        let base = timed
+        // Check for new/changed concepts inside .okf/ that are missing from their index.md.
+        let missing_concepts: Vec<String> = {
+            let all_missing: BTreeSet<String> =
+                crate::index::missing_from_index(&bundle_dir).into_iter().collect();
+            if all_missing.is_empty() {
+                Vec::new()
+            } else {
+                timed
+                    .iter()
+                    .filter(|(t, p)| *t > mark && p.starts_with(".okf/"))
+                    .filter_map(|(_, p)| p.strip_prefix(".okf/"))
+                    .filter(|rel| all_missing.contains(*rel))
+                    .map(|s| s.to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            }
+        };
+
+        // A change counts only if it is newer than the latest bundle change, the last report,
+        // and any `okf log --none` record.
+        let mut base = timed
             .iter()
             .filter(|(t, p)| p.starts_with(".okf/") && *t > mark)
             .map(|(t, _)| *t)
             .fold(mark, i64::max);
-        let changed: Vec<(i64, String)> = timed
-            .into_iter()
+        if let Some(nu) = &no_update {
+            base = base.max(nu.at);
+        }
+
+        let mut changed: Vec<(i64, String)> = timed
+            .iter()
             .filter(|(t, p)| !p.starts_with(".okf/") && *t > base)
+            .cloned()
             .collect();
-        if changed.is_empty() {
+
+        // Also filter out files explicitly captured in `no_update.dirty` with unchanged mtime.
+        if let Some(nu) = &no_update {
+            changed.retain(|(t, p)| match nu.dirty.get(p) {
+                Some(&nu_t) => *t > nu_t,
+                None => true,
+            });
+        }
+
+        // If the bundle uses `covers: [globs]` on concepts, map changed files to matching concepts.
+        let mut covers_report: Option<Vec<String>> = None;
+        if !changed.is_empty() {
+            if let Ok(b) = crate::bundle::load(&bundle_dir) {
+                let has_covers = b.docs.iter().any(|d| !d.is_index && !d.is_log && !d.meta.covers.is_empty());
+                if has_covers {
+                    let changed_files: BTreeSet<&str> = changed.iter().map(|(_, p)| p.as_str()).collect();
+                    let mut matched_lines = Vec::new();
+                    for d in &b.docs {
+                        if d.is_index || d.is_log || d.meta.covers.is_empty() {
+                            continue;
+                        }
+                        let mut hits: Vec<&str> = Vec::new();
+                        for f in &changed_files {
+                            if d.meta.covers.iter().any(|g| crate::gate::glob_match(g, f)) {
+                                hits.push(f);
+                            }
+                        }
+                        if !hits.is_empty() {
+                            let sample: Vec<&str> = hits.iter().copied().take(3).collect();
+                            let suffix = if hits.len() > 3 {
+                                format!(", +{} more", hits.len() - 3)
+                            } else {
+                                String::new()
+                            };
+                            matched_lines.push(format!("  - {} (covers: {}{suffix})", d.rel, sample.join(", ")));
+                        }
+                    }
+                    if matched_lines.is_empty() {
+                        // Bundle uses covers and no concept matched -> stay silent on code changes.
+                        changed.clear();
+                    } else {
+                        covers_report = Some(matched_lines);
+                    }
+                }
+            }
+        }
+
+        if changed.is_empty() && missing_concepts.is_empty() {
             continue;
         }
 
-        let newest = changed.iter().map(|(t, _)| *t).max().unwrap_or(0);
+        let newest_code = changed.iter().map(|(t, _)| *t).max().unwrap_or(0);
+        let newest_okf = timed
+            .iter()
+            .filter(|(_, p)| p.starts_with(".okf/"))
+            .map(|(t, _)| *t)
+            .max()
+            .unwrap_or(0);
+        let newest = newest_code.max(newest_okf);
         std::fs::write(&marker, format!("{newest}\n"))
             .map_err(|e| anyhow!("okf hook stop: cannot write {marker}: {e}"))?;
 
-        let files: Vec<String> = changed.iter().map(|(_, p)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let mut lines: Vec<String> = files.iter().take(10).map(|f| format!("  - {f}")).collect();
-        if files.len() > 10 {
-            lines.push(format!("  - … and {} more", files.len() - 10));
+        if !changed.is_empty() {
+            if let Some(concept_lines) = covers_report {
+                report.push_str(&format!(
+                    "\n{r}/.okf — concepts covering files changed this session:\n{}",
+                    concept_lines.join("\n")
+                ));
+            } else {
+                let files: Vec<String> = changed
+                    .iter()
+                    .map(|(_, p)| p.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut lines: Vec<String> = files.iter().take(10).map(|f| format!("  - {f}")).collect();
+                if files.len() > 10 {
+                    lines.push(format!("  - … and {} more", files.len() - 10));
+                }
+                report.push_str(&format!(
+                    "\n{r}/.okf — changed this session after the bundle's latest update:\n{}",
+                    lines.join("\n")
+                ));
+            }
         }
-        report.push_str(&format!(
-            "\n{r}/.okf — changed this session after the bundle's latest update:\n{}",
-            lines.join("\n")
-        ));
+
+        if !missing_concepts.is_empty() {
+            any_unindexed = true;
+            let lines: Vec<String> = missing_concepts.iter().map(|c| format!("  - {c}")).collect();
+            report.push_str(&format!(
+                "\n{r}/.okf — new concepts missing from their index.md:\n{}",
+                lines.join("\n")
+            ));
+        }
     }
 
     if report.is_empty() {
-        return Ok(Vec::new());
+        return Ok(allow_output(format));
     }
+
+    let index_line = if any_unindexed {
+        "\n- Index new concepts: `okf index`"
+    } else {
+        ""
+    };
     let reason = format!(
-        "OKF check before stopping:{report}\n\nIf these changes affect anything the bundle describes, load the `okf` skill, update the affected concepts, add a log.md entry at the top (newest first, like git log), and run the validator. If they don't, say so in one line and stop. A repo is checked again only for changes newer than these."
+        "OKF check before stopping:{report}\n\nWays out:\n- Update affected concepts, add a log entry (`okf log add \"<summary>\"`), and validate (`okf validate .okf --strict`).{index_line}\n- If no bundle update is needed: `okf log --none \"<reason>\"`.\nA repo is checked again only for changes newer than these."
     );
-    Ok(format!("{{\n  \"decision\": \"block\",\n  \"reason\": {}\n}}\n", json_string(&reason)).into_bytes())
+
+    Ok(block_output(format, &reason))
+}
+
+fn allow_output(format: HookFormat) -> Vec<u8> {
+    match format {
+        HookFormat::Claude => Vec::new(),
+        HookFormat::Agy => b"{}\n".to_vec(),
+    }
+}
+
+fn block_output(format: HookFormat, reason: &str) -> Vec<u8> {
+    match format {
+        HookFormat::Claude => format!(
+            "{{\n  \"decision\": \"block\",\n  \"reason\": {}\n}}\n",
+            json_string(reason)
+        )
+        .into_bytes(),
+        HookFormat::Agy => {
+            let payload = json!({
+                "decision": "continue",
+                "reason": reason,
+            });
+            let mut s = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            s.push('\n');
+            s.into_bytes()
+        }
+    }
 }
 
 /// The transcript text, or empty when it cannot be read (reported on stderr).
@@ -190,7 +439,7 @@ fn first_timestamp(text: &str) -> (String, i64) {
             Value::String(s) => parse_iso(s).unwrap_or(0),
             _ => 0,
         };
-        return (jq_text(Some(&ts)), epoch);
+        return (super::jq_text(Some(&ts)), epoch);
     }
     (String::new(), 0)
 }
@@ -356,16 +605,6 @@ fn bundle_root(dir: &str) -> Option<String> {
     if Path::new(&format!("{r}/.okf")).is_dir() { Some(r) } else { None }
 }
 
-/// The mtime (epoch seconds, not following symlinks) of a path under base, if it exists.
-fn mtime(base: &str, rel: &str) -> Option<i64> {
-    if rel.is_empty() {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(Path::new(base).join(rel)).ok()?;
-    let secs = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    Some(secs as i64)
-}
-
 /// Uncommitted paths of the repo that changed at or after `t`, as (time, path).
 /// A deleted file counts by the time of its folder.
 fn session_changes(repo: &str, t: i64) -> Vec<(i64, String)> {
@@ -373,7 +612,6 @@ fn session_changes(repo: &str, t: i64) -> Vec<(i64, String)> {
         return Vec::new();
     };
     let status = String::from_utf8_lossy(&status).into_owned();
-    // A rename or copy entry is followed by its old name, which no longer exists.
     let mut files: Vec<String> = Vec::new();
     let mut skip = false;
     for entry in status.split('\0').filter(|e| !e.is_empty()) {
@@ -392,7 +630,7 @@ fn session_changes(repo: &str, t: i64) -> Vec<(i64, String)> {
 
     let mut file_times: BTreeMap<String, i64> = BTreeMap::new();
     for f in &files {
-        if let Some(m) = mtime(repo, f) {
+        if let Some(m) = file_mtime(repo, f) {
             file_times.insert(f.clone(), m);
         }
     }
@@ -402,7 +640,7 @@ fn session_changes(repo: &str, t: i64) -> Vec<(i64, String)> {
             continue;
         }
         let d = folder_of(f);
-        if let Some(m) = mtime(repo, &d) {
+        if let Some(m) = file_mtime(repo, &d) {
             folder_times.insert(d, m);
         }
     }
@@ -428,7 +666,7 @@ fn folder_of(path: &str) -> String {
     if s == path { ".".to_string() } else { s }
 }
 
-/// Files a session's commits changed since the session began, as (commit time, path).
+/// Files changed in commits since `since` (ISO timestamp), as (commit time, path).
 fn git_log_changes(repo: &str, since: &str) -> Vec<(i64, String)> {
     let Some(log) = git(
         repo,
@@ -436,7 +674,20 @@ fn git_log_changes(repo: &str, since: &str) -> Vec<(i64, String)> {
     ) else {
         return Vec::new();
     };
-    let log = String::from_utf8_lossy(&log).into_owned();
+    parse_git_log_output(&log)
+}
+
+/// Files changed in commits after `base_head` up to HEAD, as (commit time, path).
+fn git_log_range_changes(repo: &str, base_head: &str) -> Vec<(i64, String)> {
+    let range = format!("{base_head}..HEAD");
+    let Some(log) = git(repo, &["log", &range, "--name-only", "--format=format:%x01%ct"]) else {
+        return Vec::new();
+    };
+    parse_git_log_output(&log)
+}
+
+fn parse_git_log_output(log: &[u8]) -> Vec<(i64, String)> {
+    let log = String::from_utf8_lossy(log);
     let mut out = Vec::new();
     let mut commit: Option<i64> = None;
     for line in log.lines() {
@@ -487,55 +738,9 @@ fn json_string(s: &str) -> String {
     o
 }
 
-/// SHA-1 of the bytes, in hex. The marker file names match the bash hook's `shasum`.
-fn sha1_hex(data: &[u8]) -> String {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            *word = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        for (slot, v) in h.iter_mut().zip([a, b, c, d, e]) {
-            *slot = slot.wrapping_add(v);
-        }
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sha1_matches_known_vectors() {
-        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    }
 
     #[test]
     fn json_string_escapes_like_jq() {

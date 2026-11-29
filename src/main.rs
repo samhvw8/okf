@@ -7,6 +7,8 @@ mod bundle;
 mod cache;
 mod gate;
 mod graph;
+mod index;
+mod keywords;
 mod log;
 mod search;
 mod wake;
@@ -84,10 +86,24 @@ enum Cmd {
     },
     /// Links out of a concept and into it.
     Links { path: String },
-    /// log.md without reading it: tail, grep, add.
+    /// log.md without reading it: tail, grep, add, or --none "<reason>".
     Log {
+        /// Record "no bundle update needed" for current changes in the hook state dir (never in log.md).
+        #[arg(long, value_name = "REASON")]
+        none: Option<String>,
         #[command(subcommand)]
-        cmd: log::LogCmd,
+        cmd: Option<log::LogCmd>,
+    },
+    /// Generate or check each folder's index.md listing inside <!-- okf:index --> markers.
+    Index {
+        /// Exit 1 and list concepts missing from their index without writing.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Keyword tools: propose missing keywords from replay events.
+    Keywords {
+        #[command(subcommand)]
+        cmd: keywords::KeywordsCmd,
     },
     /// Check paths (or a diff) against applies_to rules, decision status edges, and retired names in log.md.
     Gate {
@@ -474,7 +490,39 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         Cmd::Spec { section, license } => return spec::run(section.as_deref(), license, out),
         Cmd::Guide { topic } => return guide::run(topic.as_deref(), out),
-        Cmd::Log { cmd } => return log::run(&bundle_root(&cli.bundle)?, cmd),
+        Cmd::Log { none, cmd } => {
+            let root = bundle_root(&cli.bundle)?;
+            if let Some(reason) = none {
+                return log::record_none(&root, &reason);
+            }
+            let Some(sub) = cmd else {
+                bail!("log requires a subcommand (tail, grep, add) or --none \"<reason>\"");
+            };
+            return log::run(&root, sub);
+        }
+        Cmd::Index { check } => {
+            let root = bundle_root(&cli.bundle)?;
+            if check {
+                let missing = index::missing_from_index(&root);
+                if missing.is_empty() {
+                    return Ok(());
+                }
+                for m in &missing {
+                    println!("{m}");
+                }
+                std::process::exit(1);
+            }
+            let updated = index::generate(&root)?;
+            if updated.is_empty() {
+                writeln!(out, "All indexes up to date.")?;
+            } else {
+                for p in &updated {
+                    writeln!(out, "Updated {}", p.display())?;
+                }
+            }
+            return Ok(());
+        }
+        Cmd::Keywords { cmd } => return keywords::run(cmd),
         Cmd::Find { query, limit, context, workspace, all_bundles, log, json, all } => {
             if cli.bundle.is_none() {
                 let cwd = std::env::current_dir()?;
@@ -673,7 +721,15 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         printed += 1;
                     }
                     if printed < own.len() {
-                        writeln!(out, "… {} more lines in this part", own.len() - printed)?;
+                        let next_line = from + printed;
+                        let rem_chars: usize = own[printed..].iter().map(|l| l.len() + 1).sum();
+                        writeln!(
+                            out,
+                            "… lines {next_line}-{own_end} of {path}#{} omitted (~{} tok) — okf show {path}#{} --all returns them",
+                            s.slug,
+                            rem_chars / 4,
+                            s.slug
+                        )?;
                     }
                     if !subs.is_empty() {
                         writeln!(out, "Subsections:")?;
@@ -689,7 +745,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             } else if all {
                 write!(out, "{text}")?;
             } else {
-                writeln!(out, "── {path}: {} ({} lines) ──", d.meta.title, lines.len())?;
+                writeln!(out, "── {path}: {} ({} lines, ~{} tok) ──", d.meta.title, lines.len(), text.len() / 4)?;
                 if !d.meta.description.is_empty() {
                     writeln!(out, "{}", d.meta.description)?;
                 }
@@ -698,7 +754,8 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         continue;
                     }
                     let indent = "  ".repeat(s.headings.len().saturating_sub(1));
-                    writeln!(out, "{indent}#{}  [{} lines]", s.slug, s.end + 1 - s.start)?;
+                    let c = s.body.len() + s.headings.last().map(|h| h.len()).unwrap_or(0);
+                    writeln!(out, "{indent}#{}  [{} lines, ~{} tok]", s.slug, s.end + 1 - s.start, c / 4)?;
                 }
                 writeln!(out, "Read one: okf show {path}#<section>   Whole file: okf show {path} --all")?;
             }
@@ -733,7 +790,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             write!(out, "{}", gate::render(&report, json))?;
         }
         Cmd::Validate { .. } | Cmd::Init { .. } | Cmd::Template { .. } => unreachable!(),
-        Cmd::Batch | Cmd::Log { .. } => unreachable!(),
+        Cmd::Batch | Cmd::Log { .. } | Cmd::Index { .. } | Cmd::Keywords { .. } => unreachable!(),
         Cmd::Hook { .. } | Cmd::Spec { .. } | Cmd::Guide { .. } => unreachable!(),
     }
     Ok(())

@@ -1,0 +1,25 @@
+{
+  "okf": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "okf hook session-start --format agy",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "okf hook prompt --format agy",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "okf hook stop --format agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

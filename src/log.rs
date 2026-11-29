@@ -31,6 +31,24 @@ pub enum LogCmd {
     },
 }
 
+/// Record "no bundle update needed" for the current repo changes in the hook state dir
+/// (never in log.md) so `okf hook stop` is satisfied for these changes.
+pub fn record_none(bundle_root: &Path, reason: &str) -> Result<()> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("--none requires a non-empty reason");
+    }
+    if reason.contains('\n') {
+        bail!("--none reason must be one line");
+    }
+    let repo_root = crate::gate::default_repo_root(bundle_root);
+    let canon = std::fs::canonicalize(&repo_root).unwrap_or(repo_root);
+    let repo_str = canon.to_string_lossy().into_owned();
+    let path = crate::hook::record_no_update(&repo_str, reason)?;
+    println!("Recorded no-update for {} ({path}): {reason}", canon.display());
+    Ok(())
+}
+
 fn entries(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut date = String::new();

@@ -313,6 +313,8 @@ pub struct Hit {
 pub const W_TITLE: f32 = 1.5;
 pub const W_DESC: f32 = 1.0;
 pub const W_TAGS: f32 = 2.0;
+pub const W_KEYWORDS: f32 = 2.5;
+pub const W_ALIASES: f32 = 2.5;
 pub const W_PATH: f32 = 2.0;
 pub const W_HEAD: f32 = 2.5;
 pub const W_BODY: f32 = 1.0;
@@ -358,12 +360,16 @@ pub fn tokenize_doc(tok: &Tokenizer, d: &Doc) -> Vec<(usize, f32, FxHashMap<Stri
     let title_t = tok.tokens(&d.meta.title);
     let desc_t = tok.tokens(&d.meta.description);
     let tags_t = tok.tokens(&d.meta.tags.join(" "));
+    let keywords_t = tok.tokens(&d.meta.keywords.join(" "));
+    let aliases_t = tok.tokens(&d.meta.aliases.join(" "));
     let mut out = Vec::with_capacity(d.sections.len().max(1));
     for (si, s) in d.sections.iter().enumerate() {
         let mut tf = FxHashMap::default();
         add_meta(&mut tf, &title_t, W_TITLE);
         add_meta(&mut tf, &desc_t, W_DESC);
         add_meta(&mut tf, &tags_t, W_TAGS);
+        add_meta(&mut tf, &keywords_t, W_KEYWORDS);
+        add_meta(&mut tf, &aliases_t, W_ALIASES);
         add_meta(&mut tf, &path_t, W_PATH);
         let head_t = tok.tokens(&s.headings.join(" "));
         add_own(&mut tf, &head_t, W_HEAD);
@@ -377,6 +383,8 @@ pub fn tokenize_doc(tok: &Tokenizer, d: &Doc) -> Vec<(usize, f32, FxHashMap<Stri
         add_meta(&mut tf, &title_t, W_TITLE);
         add_meta(&mut tf, &desc_t, W_DESC);
         add_meta(&mut tf, &tags_t, W_TAGS);
+        add_meta(&mut tf, &keywords_t, W_KEYWORDS);
+        add_meta(&mut tf, &aliases_t, W_ALIASES);
         add_meta(&mut tf, &path_t, W_PATH);
         out.push((usize::MAX, 8.0, tf));
     }
@@ -476,7 +484,15 @@ impl Index {
                 None => true,
                 Some(None) => false,
                 Some(Some(ac)) => {
-                    let mut hay = format!("{} {} {} {}", d.meta.title, d.meta.description, d.meta.tags.join(" "), d.rel);
+                    let mut hay = format!(
+                        "{} {} {} {} {} {}",
+                        d.meta.title,
+                        d.meta.description,
+                        d.meta.tags.join(" "),
+                        d.meta.keywords.join(" "),
+                        d.meta.aliases.join(" "),
+                        d.rel
+                    );
                     for s in &d.sections {
                         hay.push(' ');
                         hay.push_str(&s.headings.join(" "));
@@ -498,6 +514,8 @@ impl Index {
             let title_t = tok.tokens(&d.meta.title);
             let desc_t = tok.tokens(&d.meta.description);
             let tags_t = tok.tokens(&d.meta.tags.join(" "));
+            let keywords_t = tok.tokens(&d.meta.keywords.join(" "));
+            let aliases_t = tok.tokens(&d.meta.aliases.join(" "));
             // File-level fields count once per file, spread thin over its sections:
             // a long file must not win just by having many sections.
             for (si, s) in d.sections.iter().enumerate() {
@@ -505,6 +523,8 @@ impl Index {
                 add_meta(&mut tf, &title_t, W_TITLE);
                 add_meta(&mut tf, &desc_t, W_DESC);
                 add_meta(&mut tf, &tags_t, W_TAGS);
+                add_meta(&mut tf, &keywords_t, W_KEYWORDS);
+                add_meta(&mut tf, &aliases_t, W_ALIASES);
                 add_meta(&mut tf, &path_t, W_PATH);
                 let head_t = tok.tokens(&s.headings.join(" "));
                 add_own(&mut tf, &head_t, W_HEAD);
@@ -519,6 +539,8 @@ impl Index {
                 add_meta(&mut tf, &title_t, W_TITLE);
                 add_meta(&mut tf, &desc_t, W_DESC);
                 add_meta(&mut tf, &tags_t, W_TAGS);
+                add_meta(&mut tf, &keywords_t, W_KEYWORDS);
+                add_meta(&mut tf, &aliases_t, W_ALIASES);
                 add_meta(&mut tf, &path_t, W_PATH);
                 let raw = format!("{} {}", d.meta.title, d.meta.description).to_lowercase();
                 entries.push(Entry { doc: di, sec: usize::MAX, tf, len: 8.0, raw });

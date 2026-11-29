@@ -1,11 +1,14 @@
-//! okf-docs.sh in Rust: the SessionStart hook. Points the session at the project's
-//! OKF bundle, or says that none exists yet. Output and exit code match the bash hook.
+//! `okf hook session-start`: SessionStart hook for Claude Code and agy.
+//! Points the session at the project's OKF bundle, steers agents to `okf find`/`okf show`,
+//! and records a per-session baseline for `okf hook stop`.
 
-use super::{dirname, find_git_root, first_object, is_inside_work_tree, jq_text, steps_aside};
+use super::{
+    HookFormat, agy_inject_system_message, dirname, field_any, find_git_root, first_object,
+    is_inside_work_tree, record_baseline, steps_aside,
+};
 use anyhow::Result;
 use std::path::Path;
 
-/// The bash hook's MAX_INDEX_LINES.
 const MAX_INDEX_LINES: usize = 60;
 
 const NO_BUNDLE: &str = "<okf_docs>
@@ -15,20 +18,29 @@ Documentation convention: project knowledge is written as OKF (Open Knowledge Fo
 </okf_docs>
 ";
 
-pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
-    let raw = first_object(input).map(|m| jq_text(m.get("cwd"))).unwrap_or_default();
+pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u8>> {
+    let fields = first_object(input).unwrap_or_default();
+    let mut raw = field_any(&fields, &["cwd"]);
+    if raw.is_empty() && format == HookFormat::Agy {
+        if let Some(arr) = fields.get("workspacePaths").and_then(|v| v.as_array()) {
+            if let Some(first) = arr.first().and_then(|v| v.as_str()) {
+                raw = first.to_string();
+            }
+        }
+    }
+    let session_id = field_any(&fields, &["session_id", "conversationId"]);
+
     let start = if raw.is_empty() {
         std::env::current_dir()?.to_string_lossy().into_owned()
     } else {
         raw
     };
-    // `cd "$cwd" && pwd -P`: the physical path of a directory, else the raw value.
     let cwd = match std::fs::canonicalize(&start) {
         Ok(p) if p.is_dir() => p.to_string_lossy().into_owned(),
         _ => start,
     };
     let git_root = find_git_root(&cwd);
-    if steps_aside(&cwd, git_root.as_deref(), "okf-docs.sh", no_step_aside) {
+    if format == HookFormat::Claude && steps_aside(&cwd, git_root.as_deref(), "okf-docs.sh", no_step_aside) {
         return Ok(Vec::new());
     }
 
@@ -46,7 +58,6 @@ pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
         }
         let up = dirname(&d);
         if up == d {
-            // The bash walk loops forever on a relative path with no slash. Stop here instead.
             break;
         }
         d = up;
@@ -54,9 +65,15 @@ pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
 
     let mut out = Vec::new();
     if let Some(bundle) = bundle {
+        // Record per-session baseline (dirty files + mtimes, git HEAD) for `okf hook stop`.
+        if !session_id.is_empty() {
+            if let Some(repo) = git_root.as_deref().or_else(|| Path::new(&bundle).parent().and_then(|p| p.to_str())) {
+                record_baseline(&session_id, repo);
+            }
+        }
         out.extend_from_slice(
             format!(
-                "<okf_docs>\nThis project's knowledge lives in an OKF (Open Knowledge Format) bundle: `{bundle}`\n- Before reading, writing or restructuring it, load the `okf` skill and follow it. The skill carries the spec: work from it, not from memory of OKF.\n- Treat the bundle as the project's documentation: consult it when it bears on the task, and update it in the same change as the code it describes.\n"
+                "<okf_docs>\nThis project's knowledge lives in an OKF (Open Knowledge Format) bundle: `{bundle}`\n- Use `okf find <query>` and `okf show <path#section>` before grep or cat on `.okf`.\n- Before reading, writing or restructuring it, load the `okf` skill and follow it. The skill carries the spec: work from it, not from memory of OKF.\n- Treat the bundle as the project's documentation: consult it when it bears on the task, and update it in the same change as the code it describes.\n"
             )
             .as_bytes(),
         );
@@ -84,6 +101,14 @@ pub fn run(input: &str, no_step_aside: bool) -> Result<Vec<u8>> {
         out.extend_from_slice(b"</okf_docs>\n");
     } else if is_inside_work_tree(&cwd, git_root.as_deref()) {
         out.extend_from_slice(NO_BUNDLE.as_bytes());
+    }
+
+    if format == HookFormat::Agy {
+        if out.is_empty() {
+            return Ok(b"{}\n".to_vec());
+        }
+        let text = String::from_utf8_lossy(&out);
+        return Ok(agy_inject_system_message(&text));
     }
     Ok(out)
 }

@@ -487,7 +487,10 @@ fn encode_doc_meta(w: &mut Writer, d: &Doc, near: &[usize]) {
     w.str(&d.meta.stale_after);
     w.str(&d.meta.date);
     w.strs(&d.meta.tags);
+    w.strs(&d.meta.keywords);
+    w.strs(&d.meta.aliases);
     w.strs(&d.meta.applies_to);
+    w.strs(&d.meta.covers);
     w.strs(&d.links);
     w.u32(near.len() as u32);
     for &n in near {
@@ -514,7 +517,10 @@ fn decode_doc_meta(bytes: &[u8]) -> Option<CachedDocMeta> {
     let stale_after = r.string()?;
     let date = r.string()?;
     let tags = r.strings()?;
+    let keywords = r.strings()?;
+    let aliases = r.strings()?;
     let applies_to = r.strings()?;
+    let covers = r.strings()?;
     let links = r.strings()?;
     let near_len = r.u32()? as usize;
     let mut near = Vec::with_capacity(near_len.min(4096));
@@ -533,7 +539,20 @@ fn decode_doc_meta(bytes: &[u8]) -> Option<CachedDocMeta> {
     }
     Some(CachedDocMeta {
         lines,
-        meta: Meta { title, description, tags, kind, status, applies_to, superseded_by, stale_after, date },
+        meta: Meta {
+            title,
+            description,
+            tags,
+            keywords,
+            aliases,
+            kind,
+            status,
+            applies_to,
+            covers,
+            superseded_by,
+            stale_after,
+            date,
+        },
         links,
         near,
         sections,
@@ -933,6 +952,9 @@ impl LoadedCache {
                 || fresh_doc.meta.status != cached_meta.meta.status
                 || fresh_doc.meta.kind != cached_meta.meta.kind
                 || fresh_doc.meta.tags != cached_meta.meta.tags
+                || fresh_doc.meta.keywords != cached_meta.meta.keywords
+                || fresh_doc.meta.aliases != cached_meta.meta.aliases
+                || fresh_doc.meta.covers != cached_meta.meta.covers
                 || fresh_doc.links != cached_meta.links
                 || fresh_doc.sections.len() != cached_meta.sections.len()
             {
@@ -1712,7 +1734,10 @@ impl LoadedCache {
                     docs_buf.str(&dm.meta.stale_after);
                     docs_buf.str(&dm.meta.date);
                     docs_buf.strs(&dm.meta.tags);
+                    docs_buf.strs(&dm.meta.keywords);
+                    docs_buf.strs(&dm.meta.aliases);
                     docs_buf.strs(&dm.meta.applies_to);
+                    docs_buf.strs(&dm.meta.covers);
                     docs_buf.strs(&dm.links);
                     docs_buf.u32(graph.near[di].len() as u32);
                     for &n in &graph.near[di] {
