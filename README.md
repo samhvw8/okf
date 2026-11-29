@@ -6,7 +6,8 @@ Read, write and check an [OKF](https://github.com/scaccogatto/okf-skills) (Open 
 okf wake                      # the bundle map, in a fixed budget
 okf find oauth token revoke   # ranked sections
 okf show auth/oauth.md#endpoints
-okf index                     # update per-folder index.md inside <!-- okf:index --> markers
+okf index                     # add concepts missing from each folder's index.md (never a second copy of a hand list)
+okf index --adopt             # take over a hand-written index: generate the list inside <!-- okf:index --> markers
 okf index --check             # exit 1 if any concept is missing from its index
 okf log tail                  # newest log entries
 okf log --none "refactor"     # satisfy stop hook without touching log.md

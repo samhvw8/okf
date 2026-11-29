@@ -256,7 +256,14 @@ fn splice_marked_block(existing: &str, block: &str) -> String {
 }
 
 /// Generate/update each folder's `index.md` inside `bundle_root`. Returns the count of updated files.
-pub fn generate(bundle_root: &Path) -> Result<Vec<PathBuf>> {
+/// Update each folder's index.md.
+///
+/// A folder index that already carries the `<!-- okf:index -->` markers gets the
+/// generated block replaced. A hand-written index without markers is never given a
+/// second copy of its list: only concepts and sub-folders it does not link yet are
+/// added, as plain lines at its end. `adopt` instead appends the full marked block
+/// to an unmarked index, for an owner who wants the list generated from now on.
+pub fn generate(bundle_root: &Path, adopt: bool) -> Result<Vec<PathBuf>> {
     let (mut concepts_by_dir, children_by_dir) = scan_bundle(bundle_root)?;
     let mut updated = Vec::new();
 
@@ -274,7 +281,12 @@ pub fn generate(bundle_root: &Path) -> Result<Vec<PathBuf>> {
 
         let new_content = if index_path.is_file() {
             let existing = std::fs::read_to_string(&index_path)?;
-            splice_marked_block(&existing, &block)
+            if existing.contains(MARK_START) || adopt {
+                splice_marked_block(&existing, &block)
+            } else {
+                let dir_rel = rel_dir.to_string_lossy().replace('\\', "/");
+                append_missing(&existing, &dir_rel, entries, child_dirs)
+            }
         } else {
             let heading = if rel_dir.as_os_str().is_empty() {
                 "Index".to_string()
@@ -381,4 +393,35 @@ pub fn missing_from_index(bundle_root: &Path) -> Vec<String> {
     }
     missing.sort();
     missing
+}
+
+/// The unmarked-index path of `generate`: the existing text plus one line per
+/// concept or sub-folder it does not link yet, in the generated order. Unchanged
+/// text when nothing is missing.
+fn append_missing(existing: &str, dir_rel: &str, entries: &[ConceptEntry], child_dirs: &[String]) -> String {
+    let linked = linked_targets(existing, dir_rel);
+    let rel = |e: &ConceptEntry| {
+        if dir_rel.is_empty() { e.file_name.clone() } else { format!("{dir_rel}/{}", e.file_name) }
+    };
+    let mut dated: Vec<&ConceptEntry> = Vec::new();
+    let mut undated: Vec<&ConceptEntry> = Vec::new();
+    for e in entries.iter().filter(|e| !linked.contains(&rel(e))) {
+        if e.iso_date.is_some() { dated.push(e) } else { undated.push(e) }
+    }
+    dated.sort_by(|a, b| b.iso_date.cmp(&a.iso_date).then_with(|| b.file_name.cmp(&a.file_name)));
+    undated.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    let mut lines: Vec<String> = dated.into_iter().chain(undated).map(format_entry).collect();
+    for sub in child_dirs {
+        let linked_dir = [format!("]({sub}/"), format!("]({sub})"), format!("](./{sub}/"), format!("](./{sub})")]
+            .iter()
+            .any(|p| existing.contains(p.as_str()));
+        if !linked_dir {
+            lines.push(format!("* [{}]({sub}/index.md)", humanize_name(sub)));
+        }
+    }
+    if lines.is_empty() {
+        return existing.to_string();
+    }
+    let trimmed = existing.trim_end_matches('\n');
+    format!("{trimmed}\n{}\n", lines.join("\n"))
 }

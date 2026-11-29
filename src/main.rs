@@ -99,6 +99,9 @@ enum Cmd {
         /// Exit 1 and list concepts missing from their index without writing.
         #[arg(long)]
         check: bool,
+        /// Append the full generated block to a hand-written index.md that has no markers yet (default: add only the missing lines).
+        #[arg(long)]
+        adopt: bool,
     },
     /// Keyword tools: propose missing keywords from replay events.
     Keywords {
@@ -500,7 +503,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             };
             return log::run(&root, sub);
         }
-        Cmd::Index { check } => {
+        Cmd::Index { check, adopt } => {
             let root = bundle_root(&cli.bundle)?;
             if check {
                 let missing = index::missing_from_index(&root);
@@ -512,7 +515,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                 }
                 std::process::exit(1);
             }
-            let updated = index::generate(&root)?;
+            let updated = index::generate(&root, adopt)?;
             if updated.is_empty() {
                 writeln!(out, "All indexes up to date.")?;
             } else {

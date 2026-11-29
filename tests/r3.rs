@@ -360,8 +360,8 @@ fn b_okf_index_generates_preserves_handwritten_sorts_dated_and_checks() {
     let missing = String::from_utf8_lossy(&chk.stdout);
     assert!(missing.contains("decisions/2026-11-28-new.md"));
 
-    // Generate indexes.
-    let gen1 = run_okf(&dir, &["index"], &[], None);
+    // Generate indexes; the root index is hand-written, so take it over with --adopt.
+    let gen1 = run_okf(&dir, &["index", "--adopt"], &[], None);
     assert!(gen1.status.success(), "okf index failed: {}", String::from_utf8_lossy(&gen1.stderr));
 
     let root_idx = fs::read_to_string(bundle.join("index.md")).unwrap();
@@ -612,4 +612,31 @@ fn e_agy_format_hooks_and_plugin_json() {
     assert!(pj["okf"]["SessionStart"].is_array());
     assert!(pj["okf"]["PreInvocation"].is_array());
     assert!(pj["okf"]["Stop"].is_array());
+}
+
+#[test]
+fn b_index_never_duplicates_a_hand_written_list() {
+    let dir = tempdir("b-hand");
+    let b = dir.join(".okf");
+    let hand = "# Tools\n\n* [Alpha](alpha.md) - The alpha tool.\n* [Beta](beta.md) - The beta tool.\n";
+    write(&b.join("index.md"), "---\nokf_version: '0.2'\n---\n# Index\n\n* [Tools](tools/) - Tools.\n");
+    write(&b.join("tools/index.md"), hand);
+    for (f, t) in [("alpha", "Alpha"), ("beta", "Beta")] {
+        write(&b.join(format!("tools/{f}.md")), &format!("---\ntype: Tool\ntitle: {t}\ndescription: d\n---\n# {t}\n"));
+    }
+    let out = run_okf(&dir, &["index"], &[], None);
+    assert!(out.status.success());
+    assert_eq!(fs::read_to_string(b.join("tools/index.md")).unwrap(), hand, "a complete hand list must stay byte-identical");
+    assert!(!fs::read_to_string(b.join("index.md")).unwrap().contains("okf:index"), "root links tools/ already");
+
+    write(&b.join("tools/gamma.md"), "---\ntype: Tool\ntitle: Gamma\ndescription: New\n---\n# Gamma\n");
+    run_okf(&dir, &["index"], &[], None);
+    let after = fs::read_to_string(b.join("tools/index.md")).unwrap();
+    assert_eq!(after, format!("{hand}* [Gamma](gamma.md) - New\n"), "only the missing concept is added, once");
+    run_okf(&dir, &["index"], &[], None);
+    assert_eq!(fs::read_to_string(b.join("tools/index.md")).unwrap(), after, "second run is a no-op");
+
+    run_okf(&dir, &["index", "--adopt"], &[], None);
+    let adopted = fs::read_to_string(b.join("tools/index.md")).unwrap();
+    assert!(adopted.contains("<!-- okf:index -->") && adopted.starts_with(&after.trim_end_matches('\n').to_string()), "--adopt appends the marked block");
 }
