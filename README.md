@@ -6,7 +6,11 @@ Read, write and check an [OKF](https://github.com/scaccogatto/okf-skills) (Open 
 okf wake                      # the bundle map, in a fixed budget
 okf find oauth token revoke   # ranked sections
 okf show auth/oauth.md#endpoints
+okf index                     # update per-folder index.md inside <!-- okf:index --> markers
+okf index --check             # exit 1 if any concept is missing from its index
 okf log tail                  # newest log entries
+okf log --none "refactor"     # satisfy stop hook without touching log.md
+okf keywords suggest .okf --events events.jsonl
 okf validate .okf --strict    # OKF v0.2 conformance (replaces okf_validate.py)
 okf init docs/.okf --title "Payments"
 okf spec --section 4.1        # one section of the spec
@@ -56,15 +60,25 @@ export OKF_CACHE_DIR=~/.cache/okf   # otherwise okf writes <bundle>/.okfcache/
 
 ## Claude Code hooks
 
-`okf hook session-start` tells a new session where the project's bundle is. `okf hook stop` blocks the end of a turn that changed code in a repo with a bundle but did not update the bundle. Add them to `~/.claude/settings.json`:
+`okf hook session-start` tells a new session where the project's bundle is and records a dirty-file/HEAD baseline. `okf hook prompt` injects high-confidence bundle answers (or medium-confidence concept pointers) on `UserPromptSubmit`. `okf hook stop` blocks the end of a turn that changed code in a repo with a bundle without updating it (respecting the session baseline, `upkeep`, `covers`, `okf log --none`, and `owner: lead` for agent-ops workers). Add them to `~/.claude/settings.json`:
 
 ```json
 {
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "okf hook session-start", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "okf hook prompt", "timeout": 5 }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "okf hook stop", "timeout": 10 }] }]
   }
 }
+```
+
+## Antigravity (agy) plugin
+
+`plugins/agy-okf/` ships a ready-to-use `hooks.json` calling `okf hook session-start --format agy`, `okf hook prompt --format agy`, and `okf hook stop --format agy` (`SessionStart`, `PreInvocation`, and `Stop`). To install:
+
+```bash
+# Link or copy plugins/agy-okf into your agy plugins folder (or copy hooks.json into .agents/hooks.json):
+ln -s "$(pwd)/plugins/agy-okf" ~/.gemini/antigravity-cli/plugins/agy-okf
 ```
 
 ## Develop

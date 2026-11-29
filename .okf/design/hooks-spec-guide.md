@@ -15,6 +15,21 @@ generated: { by: claude-code/claude-haiku-5-5, at: 2026-11-28T22:00:00+07:00 }
 - `okf guide [topic]` (src/guide.rs): the operating guide, embedded from `skills/okf/guide.md`. Combines upstream `okf` + `validate` skill texts with all local hub rules ("Timelines are newest first", newest-first `log.md` updates, `--fix-log-order` safety rules, `--templates` / `OKF_TEMPLATES` guidance).
 - `skills/okf/SKILL.md`: about 1.3 KB, with `user-invocable`, `argument-hint`, and `allowed-tools` frontmatter. Points agents to `okf guide`, `okf spec --section`, `okf init --templates "${CLAUDE_SKILL_DIR}/templates"`, and `okf validate --strict`.
 
+# Round 3 additions (precision, steering, index, keywords, agy)
+
+- **Precise stop hook (`src/hook/stop.rs`, `src/hook/mod.rs`, `src/log.rs`)**:
+  - `okf hook session-start` records a per-session baseline (`started_at`, pure-Rust `HEAD`, dirty files + mtimes) in `$TMPDIR/okf-stop/<session>/baseline-<repo>.json`; `okf hook stop` excludes pre-existing dirty files and pre-session commits, keeping Claude transcript windows as a second filter.
+  - Root `index.md` `upkeep` supports a YAML mapping (`enforced`, `ignore: [globs]`, `owner: lead|any`); default ignore skips fonts, `*.log`, lockfiles, and binaries/media/archives.
+  - Concepts may declare `covers: [globs]`: when a bundle uses `covers`, `okf hook stop` names matching concepts and stays silent when none match.
+  - `okf log --none "<reason>"` records a per-repo no-update entry in the hook state dir (never touching `log.md`) and satisfies the stop hook for current changes.
+  - When `upkeep.owner: lead` and termctl's `registry.json` shows an active lease for the current terminal pane under a lead, the stop hook skips blocking. Block text names the exact commands (`okf log add`, `okf index`, `okf validate`, `okf log --none`).
+- **`okf index [--check]` (`src/index.rs`)**: generates per-folder `index.md` listings inside `<!-- okf:index --> ... <!-- /okf:index -->` markers (dated concepts newest first with ISO date prefix), leaving hand-written text outside untouched; `--check` exits 1 with missing concepts; `okf hook stop` also reports new concepts missing from their index. Not added to `okf validate` to preserve Python oracle parity.
+- **Steering (`src/hook/prompt.rs`, `src/hook/session_start.rs`, `src/main.rs`)**:
+  - `okf hook prompt` (`UserPromptSubmit` / agy `PreInvocation`) uses a tiered gate: HIGH injects top 3–5 section pointers with one-line snippets and applying decisions (~2,500 char cap); MEDIUM injects only concept titles; otherwise silent. Skips `<task-notification>`, `[agent-ops from ...]`, `[task ...]`, and `<system-reminder>` blocks; exits 0 with no output on any error.
+  - `okf hook session-start` steers agents to `okf find` and `okf show` before grep or cat on `.okf`.
+  - `okf show` outlines include `~tok` per section, and capped sections end with named gap pointers (`lines X-Y of path#section omitted (~N tok) — okf show path#section --all returns them`).
+- **Antigravity (`agy`) support (`--format agy`, `plugins/agy-okf/hooks.json`)**: `session-start`, `prompt`, and `stop` accept camelCase agy payloads (`conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, `lastUserInput`, `continuationActive`) and emit agy `injectSteps` (`systemMessage`) or `{"decision":"continue","reason":...}`.
+
 The hook commands print the same bytes as the bash originals. `steps_aside` keeps bash's same-folder check (via `current_exe`) and supports `--no-step-aside` for project-local shims.
 
 # Checks

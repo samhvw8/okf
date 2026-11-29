@@ -2,6 +2,9 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-11-29
+* **Update**: Round 3 precision, steering, indexing, keywords, and agy support: session-start baseline (`dirty` + `HEAD`) and steering to `okf find`/`okf show`, stop hook `upkeep` mapping + default ignores + `covers` globs + `okf log --none` + `owner: lead` agent-ops worker detection + unindexed concept check + exact-command block text, `okf index [--check]` with `<!-- okf:index -->` blocks, `okf hook prompt` tiered gate (`UserPromptSubmit` / agy `PreInvocation`), `okf show` `~tok` outlines and named gap pointers, `keywords`/`aliases` indexing + `okf keywords suggest`, and `--format agy` + `plugins/agy-okf/hooks.json` — [hooks, spec and guide](/design/hooks-spec-guide.md), [ranking](/design/ranking.md).
+
 ## 2026-11-28
 * **Update**: Moved eval/ (benchmarks, judges) and the drift task to the private okf-evals repo with the benchmark data; this repo keeps the code, tests, skill and bundle.
 * **Update**: Release setup: GitHub Actions builds macOS and Linux (arm64, amd64) archives plus a skill archive and SHA256SUMS on a v* tag; install via mise (github:samhvw8/okf), curl (install.sh, checksum-verified, --skill DIR) or cargo; the skill moved to skills/okf for ccp; MIT LICENSE and NOTICE added.

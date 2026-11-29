@@ -16,6 +16,8 @@ A bundle is conformant (§11) iff: every non-reserved `.md` file has a parseable
 
 - **One concept = one file.** The file path (minus `.md`) is the concept ID.
 - **Frontmatter:** `type` is required. Add `title`, `description`, `tags` when they aid consumption; add `resource` (a canonical URI) only for concepts bound to a real asset — omit it for abstract concepts.
+- **Keywords and aliases:** add `keywords: [...]` and `aliases: [...]` in frontmatter with the words someone would search before knowing the answer (for example, on a no-clocks decision: `cron, timer, scheduler, delayed job`), in English and Vietnamese when the project uses both. Run `okf keywords suggest <bundle> --events <jsonl>` to propose missing keywords from replay events.
+- **Stop-hook precision:** concepts may declare `covers: [globs]` so `okf hook stop` names only matching concepts and stays silent when none match. Root `index.md` `upkeep` may be a mapping (`enforced`, `ignore: [globs]`, `owner: lead|any`). Run `okf log --none "<reason>"` when code changes need no bundle update.
 - **Body:** prefer structural markdown (headings, tables, lists, fenced code). Conventional headings: `# Schema`, `# Examples`, `# Computation`.
 - **Cross-links:** standard markdown links; prefer absolute bundle-relative form (`/services/auth-api.md`). A link asserts a relationship; its *kind* lives in the surrounding prose, not the link.
 - **Reserved files:** `index.md` (directory listing, no frontmatter, except the bundle-root index, which may carry `okf_version` and this plugin's `upkeep: enforced` opt-in flag, plus `recursive: true` (or a depth `n`: levels below the root, `true` is 6) to make the hook watch nested git repos) and `log.md` (ISO-dated history, newest first). Never use these names for concepts.
@@ -74,7 +76,7 @@ Use this mode to keep a bundle in sync with reality.
 
 1. Identify which concepts the change affects (search by `resource`, path, or topic). This bookkeeping is exactly what agents are good at — touch every affected file in one pass.
 2. Update the body and `generated.at` (with your own actor in `generated.by`); fix or add cross-links; create new concepts for new assets; mark removed assets `status: deprecated` and note the deprecation in `log.md` rather than silently deleting context. Facing a whole v0.1 bundle rather than a stray field? Do not hand-edit it — run the validator's `--migrate` once.
-3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Add a dated entry at the top of `log.md` describing what changed. When you add to a timeline section inside a concept, add the new row at the top.
+3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group; `okf index` refreshes marked `<!-- okf:index -->` blocks and `okf index --check` lists unindexed concepts). Add a dated entry at the top of `log.md` describing what changed. When you add to a timeline section inside a concept, add the new row at the top.
 4. Validate.
 
 ## Consume

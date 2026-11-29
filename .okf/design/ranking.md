@@ -19,7 +19,7 @@ A grep-style query works as-is: `a|b|c` becomes its words, and `\b`, `\s` and `.
 
 # Score
 
-BM25 (k1 = 1.2, b = 0.3) over a weighted term frequency. Each section counts its own body (weight 1.0) and heading path (2.5), plus its file's path (2.0), tags (2.0), title (1.5) and description (1.0).
+BM25 (k1 = 1.2, b = 0.3) over a weighted term frequency. Each section counts its own body (weight 1.0) and heading path (2.5), plus its file's path (2.0), tags (2.0), keywords (2.5), aliases (2.5), title (1.5) and description (1.0). `okf keywords suggest <bundle> --events <jsonl>` proposes missing `keywords:` per concept from replay events (prints only, never writes).
 
 Then:
 
