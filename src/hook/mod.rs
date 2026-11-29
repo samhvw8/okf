@@ -576,11 +576,25 @@ pub(crate) fn parse_upkeep_config(bundle_root: &Path) -> UpkeepConfig {
 }
 
 /// Detect whether the current terminal pane is a worker under an agent-ops lead
-/// by reading termctl's `registry.json` (read-only).
-pub(crate) fn is_agent_ops_worker() -> bool {
-    let Some((full_id, native_id)) = current_pane_id() else {
+/// by reading termctl's `registry.json` (read-only), or checking the transcript's
+/// first user message for a harness-ops task brief.
+pub(crate) fn is_agent_ops_worker(transcript_text: Option<&str>) -> bool {
+    if is_worker_in_termctl_registry() {
+        return true;
+    }
+    if let Some(text) = transcript_text {
+        if is_worker_transcript(text) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_worker_in_termctl_registry() -> bool {
+    let candidates = all_current_pane_ids();
+    if candidates.is_empty() {
         return false;
-    };
+    }
     let state_dir = std::env::var("TERMCTL_STATE_DIR")
         .ok()
         .filter(|s| !s.is_empty())
@@ -601,20 +615,25 @@ pub(crate) fn is_agent_ops_worker() -> bool {
         return false;
     };
 
+    let matches_any = |pane: &str, owner: &str| -> bool {
+        if owner.is_empty() || pane.is_empty() {
+            return false;
+        }
+        candidates.iter().any(|(full_id, native_id)| {
+            (pane == full_id || pane == native_id) && owner != full_id && owner != native_id
+        })
+    };
+
     // v3 format: leases map
     if let Some(leases) = v.get("leases").and_then(Value::as_object) {
         for lease in leases.values() {
             let state = lease.get("state").and_then(Value::as_str).unwrap_or("");
-            if state != "active" {
+            if !matches!(state, "active" | "running") {
                 continue;
             }
             let pane = lease.get("pane").and_then(Value::as_str).unwrap_or("");
             let owner = lease.get("owner").and_then(Value::as_str).unwrap_or("");
-            if !owner.is_empty()
-                && owner != full_id
-                && owner != native_id
-                && (pane == full_id || pane == native_id)
-            {
+            if matches_any(pane, owner) {
                 return true;
             }
         }
@@ -623,16 +642,12 @@ pub(crate) fn is_agent_ops_worker() -> bool {
     if let Some(tasks) = v.get("tasks").and_then(Value::as_object) {
         for task in tasks.values() {
             let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-            if status != "running" {
+            if !matches!(status, "running" | "active") {
                 continue;
             }
             let pane = task.get("pane").and_then(Value::as_str).unwrap_or("");
             let owner = task.get("owner").and_then(Value::as_str).unwrap_or("");
-            if !owner.is_empty()
-                && owner != full_id
-                && owner != native_id
-                && (pane == full_id || pane == native_id)
-            {
+            if matches_any(pane, owner) {
                 return true;
             }
         }
@@ -640,23 +655,53 @@ pub(crate) fn is_agent_ops_worker() -> bool {
     false
 }
 
-/// Resolve current pane ID following termctl's backend precedence: tmux > hc > rex > iterm2.
-fn current_pane_id() -> Option<(String, String)> {
+/// True when the transcript's first user message is a harness-ops worker brief
+/// (e.g. `[task t... from ...] ... Role: leaf` or `harness-ops task done`).
+fn is_worker_transcript(text: &str) -> bool {
+    for value in values(text) {
+        let Ok(Value::Object(entry)) = value else { continue };
+        if entry.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(msg) = entry.get("message").and_then(Value::as_object) else { continue };
+        let content_str = match msg.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|it| it.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        let t = content_str.trim();
+        if t.starts_with("[task ")
+            && (t.contains("Role: leaf") || t.contains("harness-ops task done"))
+        {
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+/// Collect all candidate `(prefixed_id, native_id)` pairs from terminal env vars.
+fn all_current_pane_ids() -> Vec<(String, String)> {
+    let mut out = Vec::new();
     if std::env::var("TMUX").ok().is_some_and(|s| !s.is_empty()) {
         if let Ok(p) = std::env::var("TMUX_PANE") {
             if !p.is_empty() {
-                return Some((format!("tmux:{p}"), p));
+                out.push((format!("tmux:{p}"), p));
             }
         }
     }
     if let Ok(id) = std::env::var("HC_TERMINAL_ID") {
         if !id.is_empty() {
-            return Some((format!("hc:{id}"), id));
+            out.push((format!("hc:{id}"), id));
         }
     }
     if let Ok(id) = std::env::var("REX_SESSION") {
         if !id.is_empty() {
-            return Some((format!("rex:{id}"), id));
+            out.push((format!("rex:{id}"), id));
         }
     }
     if let Ok(s) = std::env::var("ITERM_SESSION_ID") {
@@ -666,11 +711,11 @@ fn current_pane_id() -> Option<(String, String)> {
                 None => s,
             };
             if !native.is_empty() {
-                return Some((format!("iterm2:{native}"), native));
+                out.push((format!("iterm2:{native}"), native));
             }
         }
     }
-    None
+    out
 }
 
 /// SHA-1 of the bytes, in hex. The marker file names match the bash hook's `shasum`.

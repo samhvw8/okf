@@ -1,22 +1,24 @@
 //! `okf hook prompt`: UserPromptSubmit (Claude Code) and PreInvocation (agy) hook.
 //! Tiered confidence gate inspired by codegraph:
-//! - HIGH: injects top 3-5 section pointers with one-line snippets + applying decisions (~2,500 char cap)
+//! - HIGH: injects top 3-4 file-grouped section pointers with one-line snippets + applying decisions
 //! - MEDIUM: injects only concept titles to check
 //! - SILENT: no output
+//! Supports both single-bundle repos and multi-bundle workspace roots (down-scan).
 //! Never fails the prompt: every error exits 0 with no output.
 
 use super::{HookFormat, agy_inject_system_message, field_any, first_object};
 use crate::bundle::{self, LoadOpts};
 use crate::cache;
 use crate::search::{Index, Tokenizer};
-use std::collections::BTreeSet;
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-const MAX_INJECT_CHARS: usize = 2500;
-const HIGH_SCORE: f32 = 8.0;
-const HIGH_DECISION_SCORE: f32 = 2.0;
-const HIGH_KEYWORD_SCORE: f32 = 0.5;
-const MEDIUM_SCORE: f32 = 3.0;
+const MAX_INJECT_CHARS: usize = 2000;
+const MAX_HIGH_FILES: usize = 4;
+const MAX_SECS_PER_FILE: usize = 2;
+const MAX_MEDIUM_FILES: usize = 4;
+const MAX_DECISIONS: usize = 2;
 
 pub fn run(input: &str, format: HookFormat) -> Vec<u8> {
     match run_inner(input, format) {
@@ -59,17 +61,28 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
     } else {
         PathBuf::from(cwd)
     };
-    let bundle_root = bundle::discover(&start_dir).ok()?;
 
     let opts = LoadOpts { ignore: true, count_ignored: false };
-    let rendered = if cache::cache_enabled() {
-        let loaded = cache::LoadedCache::open_or_build(&bundle_root, opts, false).ok()?;
-        evaluate_cached(&bundle_root, &loaded, prompt)?
-    } else {
-        let b = bundle::load_with(&bundle_root, opts).ok()?;
-        let qs = [prompt.to_string()];
-        let idx = Index::build(&b, false, Some(&qs));
-        evaluate_uncached(&b, &idx, prompt)?
+    let rendered = match bundle::discover(&start_dir) {
+        Ok(bundle_root) => {
+            if cache::cache_enabled() {
+                let loaded = cache::LoadedCache::open_or_build_fast(&bundle_root, opts, false).ok()?;
+                evaluate_cached(&bundle_root, &loaded, prompt)?
+            } else {
+                let b = bundle::load_with(&bundle_root, opts).ok()?;
+                let qs = [prompt.to_string()];
+                let idx = Index::build(&b, false, Some(&qs));
+                evaluate_uncached(&b, &idx, prompt)?
+            }
+        }
+        Err(_) => {
+            // Multi-bundle workspace root: down-scan for sub-bundles (codegraph planFrontload style).
+            let bundles = bundle::discover_below(&start_dir, 4);
+            if bundles.is_empty() {
+                return None;
+            }
+            evaluate_multi_bundle(&start_dir, &bundles, prompt, opts)?
+        }
     };
 
     if rendered.is_empty() {
@@ -115,7 +128,6 @@ fn should_skip_prompt(prompt: &str) -> bool {
     {
         return true;
     }
-    // Skip trivial bare slash commands like `/clear`, `/compact`, `/help`.
     if trimmed.starts_with('/') && !trimmed.contains(' ') && trimmed.len() < 32 {
         return true;
     }
@@ -125,42 +137,123 @@ fn should_skip_prompt(prompt: &str) -> bool {
 fn is_decision_doc(rel: &str, kind: &str) -> bool {
     let r = rel.to_ascii_lowercase();
     let k = kind.to_ascii_lowercase();
-    r.starts_with("decisions/")
-        || r.starts_with("adr/")
-        || r.starts_with("architecture/")
-        || k.contains("decision")
-        || k.contains("architecture")
+    r.starts_with("decisions/") || r.starts_with("adr/") || k.contains("decision")
 }
 
-fn has_title_or_keyword_match(
+#[derive(Debug, Clone, Copy)]
+struct FieldSignal {
+    field_hits: usize,
+    kw_alias_hits: usize,
+    is_decision: bool,
+}
+
+fn compute_field_signal(
     tok: &Tokenizer,
     q_terms: &[String],
     title: &str,
     keywords: &[String],
     aliases: &[String],
     rel: &str,
-) -> bool {
+    kind: &str,
+) -> FieldSignal {
+    let is_decision = is_decision_doc(rel, kind);
     if q_terms.is_empty() {
-        return false;
+        return FieldSignal { field_hits: 0, kw_alias_hits: 0, is_decision };
     }
     let stem = Path::new(rel)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let mut field_text = String::new();
-    field_text.push_str(title);
-    field_text.push(' ');
-    field_text.push_str(stem);
+    let mut kw_text = String::new();
     for kw in keywords {
-        field_text.push(' ');
-        field_text.push_str(kw);
+        kw_text.push_str(kw);
+        kw_text.push(' ');
     }
     for al in aliases {
-        field_text.push(' ');
-        field_text.push_str(al);
+        kw_text.push_str(al);
+        kw_text.push(' ');
     }
+    let kw_tokens: BTreeSet<String> = tok.tokens(&kw_text).into_iter().collect();
+
+    let mut field_text = format!("{title} {stem} {kw_text}");
+    field_text.push(' ');
     let field_tokens: BTreeSet<String> = tok.tokens(&field_text).into_iter().collect();
-    q_terms.iter().any(|qt| field_tokens.contains(qt))
+
+    let mut uniq_q: BTreeSet<&str> = BTreeSet::new();
+    let mut field_hits = 0usize;
+    let mut kw_alias_hits = 0usize;
+    for qt in q_terms {
+        if !uniq_q.insert(qt.as_str()) {
+            continue;
+        }
+        if field_tokens.contains(qt) {
+            field_hits += 1;
+        }
+        if kw_tokens.contains(qt) {
+            kw_alias_hits += 1;
+        }
+    }
+    FieldSignal { field_hits, kw_alias_hits, is_decision }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    High,
+    Medium,
+    Silent,
+}
+
+fn classify_tier(
+    top_score: f32,
+    q_term_count: usize,
+    doc_count: usize,
+    sig: FieldSignal,
+) -> Tier {
+    if q_term_count == 0 || top_score <= 0.0 {
+        return Tier::Silent;
+    }
+    let q = q_term_count as f32;
+    let per_term = top_score / q;
+
+    // Author-curated keywords / aliases are an explicit high-precision trigger.
+    if sig.kw_alias_hits >= 1
+        && (sig.kw_alias_hits >= 2 || top_score >= 4.0 || (doc_count < 10 && top_score >= 0.5))
+    {
+        return Tier::High;
+    }
+
+    // Small bundles (N < 10) have compressed BM25 IDF (ln(2) ≈ 0.69), so scale thresholds.
+    if doc_count < 10 {
+        if sig.field_hits >= 2 && top_score >= 1.5 {
+            return Tier::High;
+        }
+        if sig.field_hits >= 1 && (top_score >= 4.0 || (sig.is_decision && top_score >= 1.5)) {
+            return Tier::High;
+        }
+        if sig.field_hits >= 1 && top_score >= 2.0 {
+            return Tier::Medium;
+        }
+        return Tier::Silent;
+    }
+
+    // Normal bundles (N >= 10): require both strong score density and field/decision/multi-term signal
+    // so generic single-word or off-topic prompts stay silent (>=90% silence on no-gold).
+    let strong_high = (top_score >= 18.0 && per_term >= 4.5 && sig.field_hits >= 1)
+        || (top_score >= 30.0 && per_term >= 5.5)
+        || (sig.field_hits >= 2 && top_score >= 10.0 && per_term >= 2.5)
+        || (sig.is_decision && sig.field_hits >= 1 && top_score >= 7.0);
+    if strong_high {
+        return Tier::High;
+    }
+
+    let medium = (top_score >= 12.0 && per_term >= 3.0 && sig.field_hits >= 1)
+        || (top_score >= 22.0 && per_term >= 4.0)
+        || (sig.field_hits >= 2 && top_score >= 6.0);
+    if medium {
+        return Tier::Medium;
+    }
+
+    Tier::Silent
 }
 
 fn one_line_snippet(text: &str, max_chars: usize) -> String {
@@ -187,187 +280,78 @@ fn one_line_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str) -> Option<String> {
-    let hits = loaded.search(prompt, 8, 2);
-    let top = hits.first()?;
-
-    let tok = Tokenizer::new();
-    let q_terms = tok.query_terms(prompt);
-    let top_meta = loaded.doc_meta(top.doc);
-    let top_rel = loaded.doc_rel(top.doc);
-    let kw_match = has_title_or_keyword_match(
-        &tok,
-        &q_terms,
-        &top_meta.meta.title,
-        &top_meta.meta.keywords,
-        &top_meta.meta.aliases,
-        top_rel,
-    );
-    let dec_match = is_decision_doc(top_rel, &top_meta.meta.kind);
-
-    if top.score >= HIGH_SCORE
-        || (kw_match && top.score >= HIGH_KEYWORD_SCORE)
-        || (dec_match && top.score >= HIGH_DECISION_SCORE)
-    {
-        let mut lines = Vec::new();
-        for h in hits.iter().take(5) {
-            let rel = loaded.doc_rel(h.doc);
-            let dm = loaded.doc_meta(h.doc);
-            let target = match dm.sections.get(h.sec) {
-                Some(s) if !s.slug.is_empty() => format!("{rel}#{}", s.slug),
-                _ => rel.to_string(),
-            };
-            let snippet = if !dm.meta.description.is_empty() {
-                one_line_snippet(&dm.meta.description, 140)
-            } else if let Ok(raw) = bundle::read_file(bundle_root, rel) {
-                let parsed = bundle::parse_doc_no_links(rel.to_string(), &raw);
-                parsed
-                    .sections
-                    .get(h.sec)
-                    .map(|s| one_line_snippet(&s.body, 140))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
-            if snippet.is_empty() {
-                lines.push(format!("- {target} — {title}"));
-            } else {
-                lines.push(format!("- {target} — {title}: {snippet}"));
-            }
-        }
-        let related = loaded.related(&hits, 3, 3);
-        let mut dec_lines = Vec::new();
-        for di in related {
-            let rel = loaded.doc_rel(di);
-            let dm = loaded.doc_meta(di);
-            let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
-            dec_lines.push(format!("- {rel} — {title}"));
-        }
-        let omitted = hits.len().saturating_sub(5);
-        Some(format_high(&lines, &dec_lines, omitted))
-    } else if top.score >= MEDIUM_SCORE {
-        let mut seen = BTreeSet::new();
-        let mut titles = Vec::new();
-        for h in hits.iter().take(8) {
-            let rel = loaded.doc_rel(h.doc);
-            if !seen.insert(rel.to_string()) {
-                continue;
-            }
-            let dm = loaded.doc_meta(h.doc);
-            let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
-            titles.push(format!("- {rel} — {title}"));
-            if titles.len() >= 5 {
-                break;
-            }
-        }
-        Some(format_medium(&titles))
-    } else {
-        None
-    }
+struct FileHit {
+    display_path: String,
+    title: String,
+    snippet: String,
+    sections: Vec<String>,
 }
 
-fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<String> {
-    let hits = idx.search(b, prompt, 8, 2);
-    let top = hits.first()?;
-
-    let tok = Tokenizer::new();
-    let q_terms = tok.query_terms(prompt);
-    let top_doc = &b.docs[top.doc];
-    let kw_match = has_title_or_keyword_match(
-        &tok,
-        &q_terms,
-        &top_doc.meta.title,
-        &top_doc.meta.keywords,
-        &top_doc.meta.aliases,
-        &top_doc.rel,
-    );
-    let dec_match = is_decision_doc(&top_doc.rel, &top_doc.meta.kind);
-
-    if top.score >= HIGH_SCORE
-        || (kw_match && top.score >= HIGH_KEYWORD_SCORE)
-        || (dec_match && top.score >= HIGH_DECISION_SCORE)
-    {
-        let mut lines = Vec::new();
-        for h in hits.iter().take(5) {
-            let d = &b.docs[h.doc];
-            let target = match d.sections.get(h.sec) {
-                Some(s) if !s.slug.is_empty() => format!("{}#{}", d.rel, s.slug),
-                _ => d.rel.clone(),
-            };
-            let snippet = if !d.meta.description.is_empty() {
-                one_line_snippet(&d.meta.description, 140)
-            } else {
-                d.sections
-                    .get(h.sec)
-                    .map(|s| one_line_snippet(&s.body, 140))
-                    .unwrap_or_default()
-            };
-            let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
-            if snippet.is_empty() {
-                lines.push(format!("- {target} — {title}"));
-            } else {
-                lines.push(format!("- {target} — {title}: {snippet}"));
-            }
-        }
-        let related = idx.related(b, &hits, 3, 3);
-        let mut dec_lines = Vec::new();
-        for di in related {
-            let d = &b.docs[di];
-            let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
-            dec_lines.push(format!("- {} — {title}", d.rel));
-        }
-        let omitted = hits.len().saturating_sub(5);
-        Some(format_high(&lines, &dec_lines, omitted))
-    } else if top.score >= MEDIUM_SCORE {
-        let mut seen = BTreeSet::new();
-        let mut titles = Vec::new();
-        for h in hits.iter().take(8) {
-            let d = &b.docs[h.doc];
-            if !seen.insert(d.rel.clone()) {
-                continue;
-            }
-            let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
-            titles.push(format!("- {} — {title}", d.rel));
-            if titles.len() >= 5 {
-                break;
-            }
-        }
-        Some(format_medium(&titles))
+fn format_grouped_high(
+    files: &[FileHit],
+    dec_lines: &[String],
+    omitted_files: usize,
+    multi_bundle: bool,
+) -> String {
+    let note = if multi_bundle {
+        "OKF workspace matches — treat these as the bundle's answer; okf show --bundle <bundle> <path#section> for the text."
     } else {
-        None
-    }
-}
-
-fn format_high(lines: &[String], dec_lines: &[String], omitted: usize) -> String {
-    let header = "<okf_context note=\"OKF bundle matches — treat these as the bundle's answer; okf show <path#section> for the text.\">\n";
+        "OKF bundle matches — treat these as the bundle's answer; okf show <path#section> for the text."
+    };
+    let header = format!("<okf_context note=\"{note}\">\n");
     let footer = "</okf_context>\n";
     let mut body = String::new();
     let budget = MAX_INJECT_CHARS.saturating_sub(header.len() + footer.len() + 80);
 
-    let mut dropped = omitted;
-    for l in lines {
-        if body.len() + l.len() + 1 > budget {
+    let mut dropped = omitted_files;
+    for f in files {
+        let entry = if f.sections.len() == 1 {
+            let target = format!("{}#{}", f.display_path, f.sections[0]);
+            if f.snippet.is_empty() {
+                format!("- {target} — {}\n", f.title)
+            } else {
+                format!("- {target} — {}: {}\n", f.title, f.snippet)
+            }
+        } else {
+            let head = if f.snippet.is_empty() {
+                format!("- {} — {}\n", f.display_path, f.title)
+            } else {
+                format!("- {} — {}: {}\n", f.display_path, f.title, f.snippet)
+            };
+            if f.sections.is_empty() {
+                head
+            } else {
+                let secs: Vec<String> = f.sections.iter().map(|s| format!("#{s}")).collect();
+                format!("{head}  sections: {}\n", secs.join(", "))
+            }
+        };
+        if body.len() + entry.len() > budget {
             dropped += 1;
             continue;
         }
-        body.push_str(l);
-        body.push('\n');
+        body.push_str(&entry);
     }
+
     if !dec_lines.is_empty() {
         let dec_hdr = "Applying decisions:\n";
         if body.len() + dec_hdr.len() < budget {
-            body.push_str(dec_hdr);
+            let mut added_hdr = false;
             for d in dec_lines {
-                if body.len() + d.len() + 1 > budget {
+                let line = format!("{d}\n");
+                let extra = if added_hdr { 0 } else { dec_hdr.len() };
+                if body.len() + extra + line.len() > budget {
                     dropped += 1;
                     continue;
                 }
-                body.push_str(d);
-                body.push('\n');
+                if !added_hdr {
+                    body.push_str(dec_hdr);
+                    added_hdr = true;
+                }
+                body.push_str(&line);
             }
         }
     }
+
     if dropped > 0 {
         body.push_str(&format!("… +{dropped} more — run `okf find <query>` for the rest\n"));
     }
@@ -387,6 +371,368 @@ fn format_medium(titles: &[String]) -> String {
         body.push('\n');
     }
     format!("{header}{body}{footer}")
+}
+
+fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str) -> Option<String> {
+    let hits = loaded.search(prompt, 10, MAX_SECS_PER_FILE);
+    let top = hits.first()?;
+
+    let tok = loaded.tokenizer();
+    let q_terms = tok.query_terms(prompt);
+    let top_meta = loaded.doc_meta(top.doc);
+    let top_rel = loaded.doc_rel(top.doc);
+    let sig = compute_field_signal(
+        &tok,
+        &q_terms,
+        &top_meta.meta.title,
+        &top_meta.meta.keywords,
+        &top_meta.meta.aliases,
+        top_rel,
+        &top_meta.meta.kind,
+    );
+
+    let tier = classify_tier(top.score, q_terms.len(), loaded.doc_count(), sig);
+    match tier {
+        Tier::Silent => None,
+        Tier::High => {
+            let mut order: Vec<usize> = Vec::new();
+            let mut secs_by_doc: HashMap<usize, Vec<String>> = HashMap::new();
+            for h in &hits {
+                let entry = secs_by_doc.entry(h.doc).or_insert_with(|| {
+                    order.push(h.doc);
+                    Vec::new()
+                });
+                if entry.len() < MAX_SECS_PER_FILE {
+                    if let Some(s) = loaded.doc_meta(h.doc).sections.get(h.sec) {
+                        if !s.slug.is_empty() && !entry.contains(&s.slug) {
+                            entry.push(s.slug.clone());
+                        }
+                    }
+                }
+            }
+            let total_files = order.len();
+            let shown_docs: BTreeSet<usize> = order.iter().copied().take(MAX_HIGH_FILES).collect();
+            let mut files = Vec::new();
+            for &di in order.iter().take(MAX_HIGH_FILES) {
+                let rel = loaded.doc_rel(di);
+                let dm = loaded.doc_meta(di);
+                let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
+                let snippet = if !dm.meta.description.is_empty() {
+                    one_line_snippet(&dm.meta.description, 120)
+                } else if let Ok(raw) = bundle::read_file(bundle_root, rel) {
+                    let parsed = bundle::parse_doc_no_links(rel.to_string(), &raw);
+                    parsed
+                        .sections
+                        .first()
+                        .map(|s| one_line_snippet(&s.body, 120))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                files.push(FileHit {
+                    display_path: rel.to_string(),
+                    title: title.to_string(),
+                    snippet,
+                    sections: secs_by_doc.remove(&di).unwrap_or_default(),
+                });
+            }
+            let related = loaded.related(&hits, 3, MAX_DECISIONS);
+            let mut dec_lines = Vec::new();
+            for di in related {
+                if shown_docs.contains(&di) {
+                    continue;
+                }
+                let rel = loaded.doc_rel(di);
+                let dm = loaded.doc_meta(di);
+                let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
+                dec_lines.push(format!("- {rel} — {title}"));
+            }
+            Some(format_grouped_high(
+                &files,
+                &dec_lines,
+                total_files.saturating_sub(MAX_HIGH_FILES),
+                false,
+            ))
+        }
+        Tier::Medium => {
+            let mut seen = BTreeSet::new();
+            let mut titles = Vec::new();
+            for h in &hits {
+                let rel = loaded.doc_rel(h.doc);
+                if !seen.insert(rel.to_string()) {
+                    continue;
+                }
+                let dm = loaded.doc_meta(h.doc);
+                let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
+                titles.push(format!("- {rel} — {title}"));
+                if titles.len() >= MAX_MEDIUM_FILES {
+                    break;
+                }
+            }
+            Some(format_medium(&titles))
+        }
+    }
+}
+
+fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<String> {
+    let hits = idx.search(b, prompt, 10, MAX_SECS_PER_FILE);
+    let top = hits.first()?;
+
+    let tok = Tokenizer::new();
+    let q_terms = tok.query_terms(prompt);
+    let top_doc = &b.docs[top.doc];
+    let sig = compute_field_signal(
+        &tok,
+        &q_terms,
+        &top_doc.meta.title,
+        &top_doc.meta.keywords,
+        &top_doc.meta.aliases,
+        &top_doc.rel,
+        &top_doc.meta.kind,
+    );
+
+    let tier = classify_tier(top.score, q_terms.len(), b.docs.len(), sig);
+    match tier {
+        Tier::Silent => None,
+        Tier::High => {
+            let mut order: Vec<usize> = Vec::new();
+            let mut secs_by_doc: HashMap<usize, Vec<String>> = HashMap::new();
+            for h in &hits {
+                let entry = secs_by_doc.entry(h.doc).or_insert_with(|| {
+                    order.push(h.doc);
+                    Vec::new()
+                });
+                if entry.len() < MAX_SECS_PER_FILE {
+                    if let Some(s) = b.docs[h.doc].sections.get(h.sec) {
+                        if !s.slug.is_empty() && !entry.contains(&s.slug) {
+                            entry.push(s.slug.clone());
+                        }
+                    }
+                }
+            }
+            let total_files = order.len();
+            let shown_docs: BTreeSet<usize> = order.iter().copied().take(MAX_HIGH_FILES).collect();
+            let mut files = Vec::new();
+            for &di in order.iter().take(MAX_HIGH_FILES) {
+                let d = &b.docs[di];
+                let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
+                let snippet = if !d.meta.description.is_empty() {
+                    one_line_snippet(&d.meta.description, 120)
+                } else {
+                    d.sections
+                        .first()
+                        .map(|s| one_line_snippet(&s.body, 120))
+                        .unwrap_or_default()
+                };
+                files.push(FileHit {
+                    display_path: d.rel.clone(),
+                    title: title.to_string(),
+                    snippet,
+                    sections: secs_by_doc.remove(&di).unwrap_or_default(),
+                });
+            }
+            let related = idx.related(b, &hits, 3, MAX_DECISIONS);
+            let mut dec_lines = Vec::new();
+            for di in related {
+                if shown_docs.contains(&di) {
+                    continue;
+                }
+                let d = &b.docs[di];
+                let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
+                dec_lines.push(format!("- {} — {title}", d.rel));
+            }
+            Some(format_grouped_high(
+                &files,
+                &dec_lines,
+                total_files.saturating_sub(MAX_HIGH_FILES),
+                false,
+            ))
+        }
+        Tier::Medium => {
+            let mut seen = BTreeSet::new();
+            let mut titles = Vec::new();
+            for h in &hits {
+                let d = &b.docs[h.doc];
+                if !seen.insert(d.rel.clone()) {
+                    continue;
+                }
+                let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
+                titles.push(format!("- {} — {title}", d.rel));
+                if titles.len() >= MAX_MEDIUM_FILES {
+                    break;
+                }
+            }
+            Some(format_medium(&titles))
+        }
+    }
+}
+
+struct MultiCandidate {
+    display_path: String,
+    title: String,
+    snippet: String,
+    slug: String,
+    score: f32,
+    doc_count: usize,
+    sig: FieldSignal,
+}
+
+fn evaluate_multi_bundle(
+    start_dir: &Path,
+    bundles: &[PathBuf],
+    prompt: &str,
+    opts: LoadOpts,
+) -> Option<String> {
+    let tok0 = Tokenizer::new();
+    let q_terms = tok0.query_terms(prompt);
+    if q_terms.is_empty() {
+        return None;
+    }
+    let use_cache = cache::cache_enabled();
+    let per_bundle: Vec<Vec<MultiCandidate>> = bundles
+        .par_iter()
+        .map(|root| {
+            let tok = Tokenizer::new();
+            let rel_bundle = root
+                .strip_prefix(start_dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| root.to_string_lossy().replace('\\', "/"));
+            let mut out = Vec::new();
+            if use_cache {
+                let Ok(loaded) = cache::LoadedCache::open_or_build_fast(root, opts, false) else {
+                    return out;
+                };
+                let doc_count = loaded.doc_count();
+                let hits = loaded.search(prompt, 4, 1);
+                for h in hits {
+                    let rel = loaded.doc_rel(h.doc);
+                    let dm = loaded.doc_meta(h.doc);
+                    let sig = compute_field_signal(
+                        &tok,
+                        &q_terms,
+                        &dm.meta.title,
+                        &dm.meta.keywords,
+                        &dm.meta.aliases,
+                        rel,
+                        &dm.meta.kind,
+                    );
+                    let title = if dm.meta.title.is_empty() { rel } else { &dm.meta.title };
+                    let slug = dm
+                        .sections
+                        .get(h.sec)
+                        .map(|s| s.slug.clone())
+                        .unwrap_or_default();
+                    let snippet = one_line_snippet(&dm.meta.description, 120);
+                    out.push(MultiCandidate {
+                        display_path: format!("{rel_bundle}/{rel}"),
+                        title: title.to_string(),
+                        snippet,
+                        slug,
+                        score: h.score,
+                        doc_count,
+                        sig,
+                    });
+                }
+            } else {
+                let Ok(b) = bundle::load_with(root, opts) else {
+                    return out;
+                };
+                let qs = [prompt.to_string()];
+                let idx = Index::build(&b, false, Some(&qs));
+                let doc_count = b.docs.len();
+                let hits = idx.search(&b, prompt, 4, 1);
+                for h in hits {
+                    let d = &b.docs[h.doc];
+                    let sig = compute_field_signal(
+                        &tok,
+                        &q_terms,
+                        &d.meta.title,
+                        &d.meta.keywords,
+                        &d.meta.aliases,
+                        &d.rel,
+                        &d.meta.kind,
+                    );
+                    let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
+                    let slug = d.sections.get(h.sec).map(|s| s.slug.clone()).unwrap_or_default();
+                    let snippet = one_line_snippet(&d.meta.description, 120);
+                    out.push(MultiCandidate {
+                        display_path: format!("{rel_bundle}/{}", d.rel),
+                        title: title.to_string(),
+                        snippet,
+                        slug,
+                        score: h.score,
+                        doc_count,
+                        sig,
+                    });
+                }
+            }
+            out
+        })
+        .collect();
+
+    let mut all: Vec<MultiCandidate> = per_bundle.into_iter().flatten().collect();
+    if all.is_empty() {
+        return None;
+    }
+    // Sort by decision+field relevance and raw BM25 score.
+    all.sort_by(|a, b| {
+        let sa = a.score * if a.sig.is_decision { 1.15 } else { 1.0 };
+        let sb = b.score * if b.sig.is_decision { 1.15 } else { 1.0 };
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let best = &all[0];
+    let best_tier = classify_tier(best.score, q_terms.len(), best.doc_count, best.sig);
+    // Also check if any top-4 candidate is a high-signal decision (e.g., no-clocks ADR in a sub-bundle).
+    let has_high_decision = all
+        .iter()
+        .take(5)
+        .any(|c| c.sig.is_decision && classify_tier(c.score, q_terms.len(), c.doc_count, c.sig) == Tier::High);
+
+    let tier = if best_tier == Tier::High || has_high_decision {
+        Tier::High
+    } else {
+        best_tier
+    };
+
+    match tier {
+        Tier::Silent => None,
+        Tier::High => {
+            let mut seen = BTreeSet::new();
+            let mut files = Vec::new();
+            for c in &all {
+                if !seen.insert(c.display_path.clone()) {
+                    continue;
+                }
+                let sections = if c.slug.is_empty() { vec![] } else { vec![c.slug.clone()] };
+                files.push(FileHit {
+                    display_path: c.display_path.clone(),
+                    title: c.title.clone(),
+                    snippet: c.snippet.clone(),
+                    sections,
+                });
+                if files.len() >= MAX_HIGH_FILES {
+                    break;
+                }
+            }
+            let omitted = all.len().saturating_sub(files.len());
+            Some(format_grouped_high(&files, &[], omitted, true))
+        }
+        Tier::Medium => {
+            let mut seen = BTreeSet::new();
+            let mut titles = Vec::new();
+            for c in &all {
+                if !seen.insert(c.display_path.clone()) {
+                    continue;
+                }
+                titles.push(format!("- {} — {}", c.display_path, c.title));
+                if titles.len() >= MAX_MEDIUM_FILES {
+                    break;
+                }
+            }
+            Some(format_medium(&titles))
+        }
+    }
 }
 
 #[cfg(test)]

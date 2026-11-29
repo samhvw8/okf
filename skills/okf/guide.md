@@ -76,7 +76,7 @@ Use this mode to keep a bundle in sync with reality.
 
 1. Identify which concepts the change affects (search by `resource`, path, or topic). This bookkeeping is exactly what agents are good at — touch every affected file in one pass.
 2. Update the body and `generated.at` (with your own actor in `generated.by`); fix or add cross-links; create new concepts for new assets; mark removed assets `status: deprecated` and note the deprecation in `log.md` rather than silently deleting context. Facing a whole v0.1 bundle rather than a stray field? Do not hand-edit it — run the validator's `--migrate` once.
-3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group; `okf index` refreshes marked `<!-- okf:index -->` blocks and `okf index --check` lists unindexed concepts). Add a dated entry at the top of `log.md` describing what changed. When you add to a timeline section inside a concept, add the new row at the top.
+3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Run `okf index` to refresh marked `<!-- okf:index -->` blocks and `okf index --check` to list unindexed concepts. Add a dated entry at the top of `log.md` describing what changed. When you add to a timeline section inside a concept, add the new row at the top.
 4. Validate.
 
 ## Consume

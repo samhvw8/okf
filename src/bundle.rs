@@ -743,7 +743,15 @@ fn parse_meta(fm: &str) -> Meta {
             _ => {}
         }
     }
-    if !ver_date.is_empty() {
+    let mut fm_date = String::new();
+    if let Some(v) = val.get("date") {
+        if let Some(d) = extract_iso_date(&yv_scalar(v)) {
+            fm_date = d;
+        }
+    }
+    if !fm_date.is_empty() {
+        m.date = fm_date;
+    } else if !ver_date.is_empty() {
         m.date = ver_date;
     } else if !gen_date.is_empty() {
         m.date = gen_date;

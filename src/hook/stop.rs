@@ -128,10 +128,14 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
     // Session start and this session's calls: from Claude transcript if present (Claude format),
     // else cwd any time (baseline narrows it).
     let use_transcript = format == HookFormat::Claude && !transcript.is_empty() && Path::new(&transcript).is_file();
-    let (since, since_epoch, calls) = if use_transcript {
-        let text = read_transcript(&transcript);
-        let (since, since_epoch) = first_timestamp(&text);
-        let calls = transcript_calls(&text, now, &home);
+    let transcript_text = if use_transcript {
+        Some(read_transcript(&transcript))
+    } else {
+        None
+    };
+    let (since, since_epoch, calls) = if let Some(ref text) = transcript_text {
+        let (since, since_epoch) = first_timestamp(text);
+        let calls = transcript_calls(text, now, &home);
         (since, since_epoch, calls)
     } else {
         (String::new(), 0, vec![(0, now, ".".to_string())])
@@ -177,7 +181,7 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow!("okf hook stop: bad exclude pattern: {e}"))?;
 
-    let worker_pane = is_agent_ops_worker();
+    let worker_pane = is_agent_ops_worker(transcript_text.as_deref());
     let mut report = String::new();
     let mut any_unindexed = false;
 

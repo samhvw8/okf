@@ -724,6 +724,21 @@ pub struct LoadedCache {
 
 impl LoadedCache {
     pub fn open_or_build(root: &Path, opts: LoadOpts, include_log: bool) -> Result<Self> {
+        Self::open_or_build_inner(root, opts, include_log, true)
+    }
+
+    /// Latency-sensitive hook path: full stat + mtime + schema + payload checksum validation,
+    /// skipping the 3-file random spot-audit re-parse to stay under the 15 ms prompt-hook budget.
+    pub fn open_or_build_fast(root: &Path, opts: LoadOpts, include_log: bool) -> Result<Self> {
+        Self::open_or_build_inner(root, opts, include_log, false)
+    }
+
+    fn open_or_build_inner(
+        root: &Path,
+        opts: LoadOpts,
+        include_log: bool,
+        run_spot_audit: bool,
+    ) -> Result<Self> {
         let timing = std::env::var_os("OKF_TIMING").is_some();
         let t0 = std::time::Instant::now();
         let disk_files = bundle::collect_disk_files(root, opts);
@@ -756,9 +771,18 @@ impl LoadedCache {
                     let all_warm = disk_files.iter().zip(stamps.iter()).all(|(df, sr)| {
                         let rel = std::str::from_utf8(&buf[sr.rel_off..sr.rel_off + sr.rel_len])
                             .unwrap_or("");
-                        rel == df.rel
-                            && sr.stamp == Stamp::from_disk(df)
-                            && sr.stamp.mtime_ns < cutoff
+                        let stamp_ok = rel == df.rel && sr.stamp == Stamp::from_disk(df);
+                        if !stamp_ok {
+                            return false;
+                        }
+                        if sr.stamp.mtime_ns < cutoff {
+                            return true;
+                        }
+                        // On nanosecond-precision filesystems (APFS/ext4), a subsecond mtime
+                        // strictly before the cache write cannot collide within a 1s tick.
+                        !run_spot_audit
+                            && sr.stamp.mtime_ns % 1_000_000_000 != 0
+                            && sr.stamp.mtime_ns < header.built_at_ns
                     });
                     let t_cmp = t3.elapsed();
                     if all_warm {
@@ -774,19 +798,21 @@ impl LoadedCache {
                         };
                         let t4 = std::time::Instant::now();
                         // Safety (c): spot audit 3 random cached files.
-                        if let Some((bad_rel, reason)) = loaded.spot_audit() {
-                            let _ = std::fs::remove_file(&cpath);
-                            append_audit_log(&cdir, &bad_rel, &reason);
-                            return Self::build_fresh(
-                                root,
-                                &disk_files,
-                                ignore_hash,
-                                expected_schema,
-                                include_log,
-                                &cdir,
-                                &cpath,
-                                None,
-                            );
+                        if run_spot_audit {
+                            if let Some((bad_rel, reason)) = loaded.spot_audit() {
+                                let _ = std::fs::remove_file(&cpath);
+                                append_audit_log(&cdir, &bad_rel, &reason);
+                                return Self::build_fresh(
+                                    root,
+                                    &disk_files,
+                                    ignore_hash,
+                                    expected_schema,
+                                    include_log,
+                                    &cdir,
+                                    &cpath,
+                                    None,
+                                );
+                            }
                         }
                         if timing {
                             eprintln!(
@@ -840,6 +866,10 @@ impl LoadedCache {
     }
 
     #[inline]
+    pub fn doc_count(&self) -> usize {
+        self.stamps.len()
+    }
+
     pub fn doc_rel(&self, doc_id: usize) -> &str {
         let sr = &self.stamps[doc_id];
         std::str::from_utf8(&self.buf[sr.rel_off..sr.rel_off + sr.rel_len]).unwrap_or("")
