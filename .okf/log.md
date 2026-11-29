@@ -3,6 +3,7 @@
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
 ## 2026-11-29
+* **Fix**: agy prompt hook answers each user input once per conversation (PreInvocation runs before every model call); agy plugin gets its required plugin.json; README names agy's real plugin folder; version 0.2.0.
 * **Update**: Calibrated `okf hook prompt` gate on the dev replay split (`P5`: HIGH `score >= 10.0 & score/q >= 1.4`, MEDIUM `score >= 6.0 & score/q >= 0.8`, raising dev gold-hit 0.157 -> 0.385 at 0.958 no-gold silence), attached primary `#section` on grouped HIGH lines, and added `okf guide` pointer to `session-start` — [prompt-hook gate sweep](/results/2026-11-29-prompt-hook-gate-sweep.md).
 * **Update**: Round 3 precision, steering, indexing, keywords, and agy support: session-start baseline (`dirty` + `HEAD`) and steering to `okf find`/`okf show`, stop hook `upkeep` mapping + default ignores + `covers` globs + `okf log --none` + `owner: lead` agent-ops worker detection + unindexed concept check + exact-command block text, `okf index [--check]` with `<!-- okf:index -->` blocks, `okf hook prompt` tiered gate (`UserPromptSubmit` / agy `PreInvocation`), `okf show` `~tok` outlines and named gap pointers, `keywords`/`aliases` indexing + `okf keywords suggest`, and `--format agy` + `plugins/agy-okf/hooks.json` — [hooks, spec and guide](/design/hooks-spec-guide.md), [ranking](/design/ranking.md).
 

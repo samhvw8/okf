@@ -77,8 +77,8 @@ export OKF_CACHE_DIR=~/.cache/okf   # otherwise okf writes <bundle>/.okfcache/
 `plugins/agy-okf/` ships a ready-to-use `hooks.json` calling `okf hook session-start --format agy`, `okf hook prompt --format agy`, and `okf hook stop --format agy` (`SessionStart`, `PreInvocation`, and `Stop`). To install:
 
 ```bash
-# Link or copy plugins/agy-okf into your agy plugins folder (or copy hooks.json into .agents/hooks.json):
-ln -s "$(pwd)/plugins/agy-okf" ~/.gemini/antigravity-cli/plugins/agy-okf
+# Link or copy plugins/agy-okf into agy's global plugins folder:
+ln -s "$(pwd)/plugins/agy-okf" ~/.gemini/config/plugins/okf
 ```
 
 ## Develop

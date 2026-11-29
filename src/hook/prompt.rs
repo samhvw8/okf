@@ -47,6 +47,11 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
     if prompt.len() < 3 || should_skip_prompt(prompt) {
         return None;
     }
+    // agy runs PreInvocation before every model call of a turn, and an injected
+    // system message persists in the trajectory: answer each user input once.
+    if format == HookFormat::Agy && agy_already_answered(&fields, prompt) {
+        return None;
+    }
 
     let mut cwd = field_any(&fields, &["cwd"]);
     if cwd.is_empty() && format == HookFormat::Agy {
@@ -741,4 +746,30 @@ mod tests {
         assert!(should_skip_prompt("/clear"));
         assert!(!should_skip_prompt("how does oauth token revocation work?"));
     }
+}
+
+/// True when this agy conversation already got an answer for this exact user
+/// input. Records the input otherwise. A state error never blocks the hook: it
+/// answers again, which costs tokens but loses nothing.
+fn agy_already_answered(fields: &serde_json::Map<String, serde_json::Value>, prompt: &str) -> bool {
+    use std::hash::{Hash, Hasher};
+    let conv = field_any(fields, &["conversationId"]);
+    if conv.is_empty() {
+        return false;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    conv.hash(&mut h);
+    let conv_key = format!("{:016x}", h.finish());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prompt.hash(&mut h);
+    let prompt_key = format!("{:016x}", h.finish());
+    let dir = PathBuf::from(super::state_root()).join("prompt");
+    let path = dir.join(conv_key);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(prompt_key.as_str()) {
+        return true;
+    }
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&path, &prompt_key);
+    }
+    false
 }

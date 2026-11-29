@@ -558,11 +558,17 @@ fn e_agy_format_hooks_and_plugin_json() {
         "lastUserInput": "Can we use a cron timer here?",
     })
     .to_string();
-    let out = run_okf(&repo, &["hook", "prompt", "--format", "agy"], &[], Some(&p_in));
+    let tmp_env = [("TMPDIR", state.to_str().unwrap())];
+    let out = run_okf(&repo, &["hook", "prompt", "--format", "agy"], &tmp_env, Some(&p_in));
     assert!(out.status.success());
     let pv: Value = serde_json::from_slice(&out.stdout).expect("valid agy prompt json");
     let pmsg = pv["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
     assert!(pmsg.contains("decisions/0001-no-clocks.md"));
+    // agy calls PreInvocation before every model call of the turn: the same
+    // user input in the same conversation must not be injected twice.
+    let out = run_okf(&repo, &["hook", "prompt", "--format", "agy"], &tmp_env, Some(&p_in));
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "second invocation must inject nothing");
 
     // stop --format agy: edit file -> decision: continue
     write(&repo.join("src/a.rs"), "fn a() { 99 }\n");
