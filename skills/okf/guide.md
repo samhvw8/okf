@@ -1,6 +1,6 @@
 # OKF guide
 
-This guide ships inside the `okf` binary. Work from it and from `okf spec`, not from memory of OKF. Topics: rules, timelines, trust, produce, maintain, consume, validate, migrate, repairing log order, templates, exit codes. Run `okf guide <topic>` for one part.
+This guide ships inside the `okf` binary. Work from it and from `okf spec`, not from memory of OKF. Topics: rules, timelines, trust, produce, maintain, consume, validate, migrate, repairing log order, repairing timelines, templates, exit codes. Run `okf guide <topic>` for one part.
 
 OKF represents knowledge as a directory of markdown files with YAML frontmatter. It is minimal by design: no schema registry, no runtime, no SDK. Your job is to produce, maintain, and consume OKF bundles **conformant with the spec**, not your memory of it.
 
@@ -31,10 +31,13 @@ Write every timeline in a bundle like `git log`: the latest item on top, so a re
 - **Index entries for dated concepts**: decisions, results, benchmarks, incidents, research runs, releases. List them newest first (inside each group, when the index groups by topic). Start the description with the ISO date: `* [Title](file.md) - 2026-11-12: <description>`. Use the date of the event (the decision, the run); if the concept has none, use `generated.at`.
 - **Timeline sections inside a concept**: history, changelog, status changes, revisions, results or benchmark runs, measurements over time. Put the newest row or bullet first. A table with a date column sorts by that column, descending.
 - **Supersession**: a new decision goes above the one it replaces. The old one stays, marked `status: deprecated`, with a link to the new one.
+- **Same date, add the time.** When two items in one timeline share a date, give each its 24-hour local time, so their order is exact: a `log.md` entry starts with it (`* 14:30 **Fix**: ...`), and an index entry or a timeline row uses `2026-11-12T14:30`. The later time goes on top. `okf log add` stamps the time itself, and `okf index` writes it when two dated concepts share a date.
 
 Not timelines: numbered procedure steps, runbook steps, and a narrative that explains cause and effect. Keep those in the order a reader must follow.
 
 `log.md` order is checked: the validator warns when date headings are out of order or repeated, and `--fix-log-order` repairs it (see Validation).
+
+The other timelines are checked too. `okf validate` warns (`timeline — ...`) when dated index entries, a dated list, a table's date column, or the timed entries under one `log.md` date are not newest first, and `--fix-timelines` sorts them (see Repairing timelines).
 
 ## Trust and lifecycle (v0.2 families)
 
@@ -109,7 +112,7 @@ v0.1 bundles validate too: a legacy `timestamp` or `# Citations` section is repo
 
 ## Migrate
 
-`okf validate --migrate` **rewrites the bundle in place** before validating. Along with `--fix-log-order`, it is one of the two validator modes that rewrite files in place (all other modes are read-only). Say what it will touch before running it on a bundle the user has not asked to migrate. Run it on a copy first when in doubt.
+`okf validate --migrate` **rewrites the bundle in place** before validating. Along with `--fix-log-order` and `--fix-timelines`, it is one of the validator modes that rewrite files in place (all other modes are read-only). Say what it will touch before running it on a bundle the user has not asked to migrate. Run it on a copy first when in doubt.
 
 ```bash
 okf validate .okf --migrate --strict
@@ -131,6 +134,18 @@ okf validate .okf --fix-log-order --strict
 - It does not touch a log that is already in order, not even its spacing.
 - Entries inside one date keep their order. For a repeated date, the section that is newer by the log's main direction goes first.
 - It refuses a log with a non-ISO `## ` heading or a fenced code block. Fix that log by hand.
+
+## Repairing timelines
+
+A `timeline —` warning means a timeline is oldest first. `--fix-timelines` **rewrites each out-of-order timeline in place**, then validates. It runs `--fix-log-order` first. Say which files it will touch before you run it on a bundle the user did not ask to fix.
+
+```bash
+okf validate .okf --fix-timelines --strict
+```
+
+- It sorts by date, newest first. Two items on one date move only when both carry a time; otherwise they keep their order.
+- In a concept list, an undated bullet moves with the dated bullet above it. In an index or a table, an undated item keeps its place.
+- It never touches numbered steps, fenced code or frontmatter, and it keeps every line. It refuses a file with CRLF line ends.
 
 ## Templates
 

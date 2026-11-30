@@ -25,6 +25,8 @@ struct ConceptEntry {
     title: String,
     description: String,
     iso_date: Option<String>,
+    /// HH:MM of the event, when the concept's dated field carries one for the same day.
+    iso_time: Option<String>,
     deprecated: bool,
 }
 
@@ -74,9 +76,29 @@ fn humanize_name(name: &str) -> String {
     }
 }
 
-fn format_entry(e: &ConceptEntry) -> String {
+/// Dates two or more dated entries share: those entries show their time (`YYYY-MM-DDTHH:MM`).
+fn shared_dates(entries: &[ConceptEntry]) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for d in entries.iter().filter_map(|e| e.iso_date.clone()) {
+        if !seen.insert(d.clone()) {
+            shared.insert(d);
+        }
+    }
+    shared
+}
+
+fn by_newest(a: &ConceptEntry, b: &ConceptEntry) -> std::cmp::Ordering {
+    b.iso_date.cmp(&a.iso_date).then_with(|| b.iso_time.cmp(&a.iso_time)).then_with(|| b.file_name.cmp(&a.file_name))
+}
+
+fn format_entry(e: &ConceptEntry, shared: &BTreeSet<String>) -> String {
     let mut desc = e.description.trim().to_string();
-    if let Some(date) = &e.iso_date {
+    let stamp = match (&e.iso_date, &e.iso_time) {
+        (Some(d), Some(t)) if shared.contains(d) => Some(format!("{d}T{t}")),
+        (d, _) => d.clone(),
+    };
+    if let Some(date) = &stamp {
         // Avoid duplicating leading ISO date if description already starts with it.
         if !desc.starts_with(date.as_str()) {
             let tag = if e.deprecated {
@@ -144,6 +166,8 @@ fn scan_bundle(bundle_root: &Path) -> Result<(BTreeMap<PathBuf, Vec<ConceptEntry
         } else {
             None
         };
+        let iso_time = (iso_date.as_deref() == Some(doc.meta.date.as_str()) && !doc.meta.time.is_empty())
+            .then(|| doc.meta.time.clone());
 
         let title = if doc.meta.title.trim().is_empty() {
             humanize_name(fname)
@@ -158,6 +182,7 @@ fn scan_bundle(bundle_root: &Path) -> Result<(BTreeMap<PathBuf, Vec<ConceptEntry
             title,
             description: doc.meta.description.trim().to_string(),
             iso_date,
+            iso_time,
             deprecated,
         });
 
@@ -207,22 +232,19 @@ fn render_block(entries: &mut [ConceptEntry], child_dirs: &[String]) -> String {
             undated.push(e);
         }
     }
-    // Dated concepts: newest first (descending ISO date, then filename descending).
-    dated.sort_by(|a, b| {
-        b.iso_date
-            .cmp(&a.iso_date)
-            .then_with(|| b.file_name.cmp(&a.file_name))
-    });
+    // Dated concepts: newest first (date, then time when both have one, then filename descending).
+    let shared = shared_dates(entries);
+    dated.sort_by(|a, b| by_newest(a, b));
     // Undated concepts: alphabetical by filename.
     undated.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
     let mut lines = Vec::new();
     lines.push(MARK_START.to_string());
     for e in dated {
-        lines.push(format_entry(e));
+        lines.push(format_entry(e, &shared));
     }
     for e in undated {
-        lines.push(format_entry(e));
+        lines.push(format_entry(e, &shared));
     }
     for sub in child_dirs {
         lines.push(format!("* [{}]({sub}/index.md)", humanize_name(sub)));
@@ -408,9 +430,10 @@ fn append_missing(existing: &str, dir_rel: &str, entries: &[ConceptEntry], child
     for e in entries.iter().filter(|e| !linked.contains(&rel(e))) {
         if e.iso_date.is_some() { dated.push(e) } else { undated.push(e) }
     }
-    dated.sort_by(|a, b| b.iso_date.cmp(&a.iso_date).then_with(|| b.file_name.cmp(&a.file_name)));
+    let shared = shared_dates(entries);
+    dated.sort_by(|a, b| by_newest(a, b));
     undated.sort_by(|a, b| a.file_name.cmp(&b.file_name));
-    let mut lines: Vec<String> = dated.into_iter().chain(undated).map(format_entry).collect();
+    let mut lines: Vec<String> = dated.into_iter().chain(undated).map(|e| format_entry(e, &shared)).collect();
     for sub in child_dirs {
         let linked_dir = [format!("]({sub}/"), format!("]({sub})"), format!("](./{sub}/"), format!("](./{sub})")]
             .iter()

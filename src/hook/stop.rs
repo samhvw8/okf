@@ -19,6 +19,37 @@ struct Use {
     start: Option<i64>,
     bg: bool,
     x: String,
+    /// Written by a Claude Code REPL script (`isVirtual`, id `repl_...`): stamped when the
+    /// script settled, not when the call ran.
+    from_script: bool,
+}
+
+/// Settle events of REPL scripts in the transcript, as (settled, started) epoch seconds:
+/// `<event kind="repl-eval" at="..." eval="N" ms="..." status="settled">`, escaped or not.
+fn repl_script_spans(text: &str) -> Vec<(i64, i64)> {
+    static EVAL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"kind=\\?"repl-eval\\?" at=\\?"([0-9T:.\-]+Z)\\?" eval=\\?"\d+\\?" ms=\\?"(\d+)"#).expect("static pattern")
+    });
+    EVAL.captures_iter(text)
+        .filter_map(|c| {
+            let at = parse_iso(&c[1])?;
+            let ms: i64 = c[2].parse().ok()?;
+            Some((at, at - ms / 1000))
+        })
+        .collect()
+}
+
+/// Where a call written by a REPL script really started: its script's start from the settle
+/// event at the same moment, else the latest REPL call at or before it, else its own stamp.
+fn script_start(stamp: i64, spans: &[(i64, i64)], repl_calls: &[i64]) -> i64 {
+    spans
+        .iter()
+        .filter(|(settled, _)| (settled - stamp).abs() <= 2)
+        .map(|(_, started)| *started)
+        .min()
+        .or_else(|| repl_calls.iter().copied().filter(|&s| s <= stamp).max())
+        .unwrap_or(stamp)
+        .min(stamp)
 }
 
 /// Paths a call can name: `~`, `$HOME` or `/` followed by path characters.
@@ -454,6 +485,8 @@ fn transcript_calls(text: &str, now: i64, home: &str) -> Vec<(i64, i64, String)>
     let path_re = Regex::new(PATH_PATTERN).expect("static path pattern");
     let mut uses: Vec<Use> = Vec::new();
     let mut results: HashMap<String, Option<i64>> = HashMap::new();
+    let script_spans = repl_script_spans(text);
+    let mut repl_calls: Vec<i64> = Vec::new();
     for value in values(text) {
         let entry = match value {
             Ok(Value::Object(e)) => e,
@@ -462,6 +495,7 @@ fn transcript_calls(text: &str, now: i64, home: &str) -> Vec<(i64, i64, String)>
         };
         let stamp = epoch_of(entry.get("timestamp"));
         let kind = entry.get("type").and_then(Value::as_str);
+        let is_virtual = entry.get("isVirtual") == Some(&Value::Bool(true));
         match kind {
             Some("assistant") => {
                 let content = match entry.get("message") {
@@ -494,7 +528,12 @@ fn transcript_calls(text: &str, now: i64, home: &str) -> Vec<(i64, i64, String)>
                                 .join(" ")
                         })
                         .unwrap_or_default();
-                    uses.push(Use { key: key_text(it.get("id")), start: stamp, bg, x });
+                    let key = key_text(it.get("id"));
+                    let from_script = is_virtual || key.starts_with("repl_");
+                    if !from_script && it.get("name").and_then(Value::as_str) == Some("REPL") {
+                        repl_calls.extend(stamp);
+                    }
+                    uses.push(Use { key, start: stamp, bg, x, from_script });
                 }
             }
             Some("user") => {
@@ -526,6 +565,7 @@ fn transcript_calls(text: &str, now: i64, home: &str) -> Vec<(i64, i64, String)>
     let mut calls = Vec::new();
     for u in uses {
         let Some(s) = u.start else { continue };
+        let s = if u.from_script { script_start(s, &script_spans, &repl_calls) } else { s };
         let end = if u.bg {
             now
         } else {
@@ -757,6 +797,43 @@ mod tests {
         assert_eq!(parse_iso("1970-01-01T00:00:10Z"), Some(10));
         assert_eq!(parse_iso("1970-01-01T00:00:10.123Z"), Some(10));
         assert_eq!(parse_iso("nope"), None);
+    }
+
+    /// A Claude Code REPL script writes the tool calls it made as "virtual" transcript entries,
+    /// all stamped when the script settles. Their window must reach back to the script's start,
+    /// or a bundle update made early in a long script falls outside every window.
+    fn repl_transcript(with_event: bool) -> String {
+        let mut t = String::new();
+        t.push_str(r#"{"type":"user","timestamp":"2026-11-29T14:00:00.000Z","message":{"role":"user","content":"go"}}"#);
+        t.push('\n');
+        t.push_str(r#"{"type":"assistant","timestamp":"2026-11-29T14:01:30.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"REPL","input":{"code":"await work()"}}]}}"#);
+        t.push('\n');
+        t.push_str(r#"{"type":"user","timestamp":"2026-11-29T14:01:30.100Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"(dispatched #666)"}]}}"#);
+        t.push('\n');
+        if with_event {
+            t.push_str(r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T14:02:18.019Z","content":"<event kind=\"repl-eval\" at=\"2026-11-29T14:02:18.019Z\" eval=\"666\" ms=\"45757\" status=\"settled\">"}"#);
+            t.push('\n');
+        }
+        t.push_str(r#"{"type":"assistant","isVirtual":true,"timestamp":"2026-11-29T14:02:18.020Z","message":{"content":[{"type":"tool_use","id":"repl_a","name":"Bash","input":{"command":"cd /work/repo && okf log add x"}}]}}"#);
+        t.push('\n');
+        t.push_str(r#"{"type":"user","isVirtual":true,"timestamp":"2026-11-29T14:02:18.020Z","message":{"content":[{"type":"tool_result","tool_use_id":"repl_a","content":"ok"}]}}"#);
+        t.push('\n');
+        t
+    }
+
+    #[test]
+    fn repl_virtual_calls_span_their_script_from_the_settle_event() {
+        let calls = transcript_calls(&repl_transcript(true), 0, "/h");
+        let c = calls.iter().find(|c| c.2 == "/work/repo").expect("call for /work/repo");
+        let settle = parse_iso("2026-11-29T14:02:18Z").unwrap();
+        assert_eq!((c.0, c.1), (settle - 45, settle), "{calls:?}");
+    }
+
+    #[test]
+    fn repl_virtual_calls_without_an_event_start_at_the_latest_repl_call() {
+        let calls = transcript_calls(&repl_transcript(false), 0, "/h");
+        let c = calls.iter().find(|c| c.2 == "/work/repo").expect("call for /work/repo");
+        assert_eq!(c.0, parse_iso("2026-11-29T14:01:30Z").unwrap(), "{calls:?}");
     }
 
     #[test]

@@ -17,7 +17,8 @@ allowed-tools: Read Write Edit Grep Glob Bash
 
 Work from the `okf` binary, not from memory of OKF.
 
-1. Run `okf guide` first. For one part, run `okf guide <topic>` (`rules`, `timelines`, `trust`, `produce`, `maintain`, `consume`, `validate`, `migrate`, `repairing log order`, `templates`, `exit codes`).
+1. Run `okf guide` first. For one part, run `okf guide <topic>` (`rules`, `timelines`, `trust`, `produce`, `maintain`, `consume`, `validate`, `migrate`, `repairing log order`, `repairing timelines`, `templates`, `exit codes`).
 2. For the spec, run `okf spec --section <n>`, for example `4.1`, or `okf spec --section Frontmatter` (`okf spec` paginates with `--part`).
 3. Start a bundle with `okf init <dir>`. It reads the `templates/` folder next to this file: set `OKF_TEMPLATES` to it, or pass `--templates <this skill's folder>/templates`.
-4. Before you call doc work done, run `okf validate <bundle> --strict`. Fix every error and warning.
+4. Every timeline is newest first, like `log.md`. When two items share a date, give each a time (`2026-11-29T14:30`); `okf log add` stamps it.
+5. Before you call doc work done, run `okf validate <bundle> --strict`. Fix every error and warning.

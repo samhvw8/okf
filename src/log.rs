@@ -22,7 +22,7 @@ pub enum LogCmd {
         #[arg(long, default_value_t = 300)]
         width: usize,
     },
-    /// Add an entry at the top of today's date section, creating the section if needed.
+    /// Add an entry, stamped with the local time (HH:MM), at the top of today's date section, creating the section if needed.
     Add {
         /// Entry type, e.g. Update, Creation, Decision, Fix.
         #[arg(long = "type", default_value = "Update")]
@@ -97,9 +97,10 @@ pub fn run(root: &Path, cmd: LogCmd) -> Result<()> {
             if text.contains('\n') {
                 bail!("a log entry is one line");
             }
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let now = chrono::Local::now();
+            let today = now.format("%Y-%m-%d").to_string();
             let t = if p.exists() { std::fs::read_to_string(&p)? } else { "# Update Log\n".to_string() };
-            let entry = format!("* **{kind}**: {text}");
+            let entry = format!("* {} **{kind}**: {text}", now.format("%H:%M"));
             let lines: Vec<&str> = t.lines().collect();
             let first_date = lines.iter().position(|l| l.starts_with("## "));
             let mut out: Vec<String> = Vec::new();

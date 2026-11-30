@@ -59,9 +59,52 @@ fn log_add_goes_on_top_under_today() {
     okf(&d, &["log", "add", "second fix"]);
     let t = std::fs::read_to_string(d.path.join("log.md")).unwrap();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let want = format!("# Update Log\n\n## {today}\n* **Update**: second fix\n* **Fix**: first fix\n\n## 2026-01-02\n");
-    assert!(t.starts_with(&want), "{t}");
+    // Each entry carries its local time, so two entries on one date sort exactly.
+    let want = regex::Regex::new(&format!(
+        r"^# Update Log\n\n## {today}\n\* \d{{2}}:\d{{2}} \*\*Update\*\*: second fix\n\* \d{{2}}:\d{{2}} \*\*Fix\*\*: first fix\n\n## 2026-01-02\n"
+    ))
+    .unwrap();
+    assert!(want.is_match(&t), "{t}");
     assert_eq!(t.matches(&format!("## {today}")).count(), 1);
+}
+
+#[test]
+fn index_shows_the_time_when_two_dated_entries_share_a_date() {
+    let d = bundle();
+    let c = |at: &str, title: &str| format!("---\ntype: Decision\ntitle: {title}\ndescription: {title} why.\ngenerated: {{ by: human:t, at: '{at}' }}\n---\n\n# Decision\n");
+    d.write("decisions/2026-11-29-a.md", &c("2026-11-29T09:10:00+07:00", "Morning"));
+    d.write("decisions/2026-11-29-b.md", &c("2026-11-29T14:30:00+07:00", "Afternoon"));
+    d.write("decisions/2026-11-28-c.md", &c("2026-11-28T23:00:00+07:00", "Yesterday"));
+    okf(&d, &["index", "--adopt"]);
+    let t = std::fs::read_to_string(d.path.join("decisions/index.md")).unwrap();
+    let a = t.find("[Afternoon](2026-11-29-b.md) - 2026-11-29T14:30: Afternoon why.").expect(&t);
+    let m = t.find("[Morning](2026-11-29-a.md) - 2026-11-29T09:10: Morning why.").expect(&t);
+    let y = t.find("[Yesterday](2026-11-28-c.md) - 2026-11-28: Yesterday why.").expect(&t);
+    assert!(a < m && m < y, "{t}");
+}
+
+#[test]
+fn validate_flags_oldest_first_timelines_and_fix_timelines_sorts_them() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.2'\n---\n\n# Demo\n\n* [A](a.md) - 2026-11-13: first\n* [B](b.md) - 2026-11-14: second\n");
+    let body = "---\ntype: Server\ntitle: A\ndescription: d\n---\n\n# Changes\n\n| Date | Change |\n|---|---|\n| 2025-05-11 | old |\n| 2026-10-21 | new |\n";
+    d.write("a.md", body);
+    d.write("b.md", "---\ntype: Note\ntitle: B\ndescription: d\n---\n\n# B\n");
+    d.write("log.md", "# Update Log\n\n## 2026-11-29\n* 09:10 **Fix**: a\n* 14:30 **Fix**: b\n");
+    let path = d.path.to_str().unwrap();
+    let before = run_okf(&["validate", path, "--strict"]);
+    let out = String::from_utf8_lossy(&before.stdout);
+    assert_eq!(before.status.code(), Some(1), "{out}");
+    assert_eq!(out.matches("timeline —").count(), 3, "{out}");
+    let fix = run_okf(&["validate", path, "--fix-timelines", "--json"]);
+    let j = String::from_utf8_lossy(&fix.stdout);
+    assert_eq!(fix.status.code(), Some(0), "{j}");
+    assert!(!j.contains("timeline —"), "{j}");
+    assert!(j.contains("\"timelines_reordered\": [\n    \"a.md\",\n    \"index.md\",\n    \"log.md\"\n  ]"), "{j}");
+    assert!(std::fs::read_to_string(d.path.join("a.md")).unwrap().ends_with("| 2026-10-21 | new |\n| 2025-05-11 | old |\n"));
+    assert!(std::fs::read_to_string(d.path.join("log.md")).unwrap().ends_with("* 14:30 **Fix**: b\n* 09:10 **Fix**: a\n"));
+    let again = run_okf(&["validate", path, "--fix-timelines", "--json"]);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("\"timelines_reordered\": []"));
 }
 
 #[test]

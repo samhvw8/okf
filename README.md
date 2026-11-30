@@ -10,9 +10,11 @@ okf index                     # add concepts missing from each folder's index.md
 okf index --adopt             # take over a hand-written index: generate the list inside <!-- okf:index --> markers
 okf index --check             # exit 1 if any concept is missing from its index
 okf log tail                  # newest log entries
+okf log add --type Fix "..."  # an entry at the top of today, stamped with the local HH:MM
 okf log --none "refactor"     # satisfy stop hook without touching log.md
 okf keywords suggest .okf --events events.jsonl
-okf validate .okf --strict    # OKF v0.2 conformance (replaces okf_validate.py)
+okf validate .okf --strict    # OKF v0.2 conformance (replaces okf_validate.py), plus newest-first timelines
+okf validate .okf --fix-timelines   # sort log.md, dated index entries, dated lists and date tables newest first
 okf init docs/.okf --title "Payments"
 okf spec --section 4.1        # one section of the spec
 okf guide timelines           # the operating guide for agents

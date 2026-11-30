@@ -749,12 +749,24 @@ fn validate_report(bundle: &Path) -> Result<Report> {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let parent_rel = rel.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let dir_abs = bundle_abs.join(parent_rel);
-        if name == "index.md" {
+        let kind = if name == "index.md" {
             check_index(path, rel, !rel.contains('/'), &mut r)?;
+            crate::timeline::Kind::Index
         } else if name == "log.md" {
             check_log(path, rel, &mut r);
+            crate::timeline::Kind::Log
         } else {
             check_concept(path, rel, &bundle_abs, &dir_abs, &mut r)?;
+            crate::timeline::Kind::Concept
+        };
+        // Timelines are newest first (okf guide): not part of the Python validator.
+        if cfg!(feature = "python-parity") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(path) {
+            for w in crate::timeline::check(&universal_newlines(&text), kind) {
+                r.warn(rel, &w);
+            }
         }
     }
     check_links(&bundle_abs, &files, &mut r);
@@ -1013,7 +1025,43 @@ pub struct Opts {
     pub max_warnings: Option<i64>,
     pub migrate: bool,
     pub fix_log_order: bool,
+    pub fix_timelines: bool,
     pub json: bool,
+}
+
+/// Sort every timeline newest first in place. Returns (rewritten, refused-with-reason).
+fn fix_timelines(bundle: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let bundle_abs = fs::canonicalize(bundle)?;
+    let mut changed = Vec::new();
+    let mut refused = Vec::new();
+    for (path, rel) in md_files(bundle)? {
+        if escapes_bundle(&path, &bundle_abs) {
+            refused.push(format!("{}: symlink points outside bundle", rel));
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let kind = match name.as_str() {
+            "index.md" => crate::timeline::Kind::Index,
+            "log.md" => crate::timeline::Kind::Log,
+            _ => crate::timeline::Kind::Concept,
+        };
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                refused.push(format!("{}: {}", rel, e));
+                continue;
+            }
+        };
+        if text.contains('\r') {
+            refused.push(format!("{}: has CRLF line ends", rel));
+            continue;
+        }
+        if let Some(new) = crate::timeline::fix(&text, kind) {
+            fs::write(&path, &new)?;
+            changed.push(rel);
+        }
+    }
+    Ok((changed, refused))
 }
 
 fn json_list(items: &[String], indent: &str) -> String {
@@ -1032,8 +1080,13 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
         return Ok(2);
     }
     let migrated = if opts.migrate { migrate(bundle)? } else { Vec::new() };
-    let (log_reordered, log_refused) = if opts.fix_log_order {
+    let (log_reordered, log_refused) = if opts.fix_log_order || opts.fix_timelines {
         fix_log_order(bundle)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (tl_reordered, tl_refused) = if opts.fix_timelines {
+        fix_timelines(bundle)?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1052,6 +1105,10 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
         s.push_str(&format!("  \"migrated\": {},\n", json_list(&migrated, "  ")));
         s.push_str(&format!("  \"log_reordered\": {},\n", json_list(&log_reordered, "  ")));
         s.push_str(&format!("  \"log_refused\": {}", json_list(&log_refused, "  ")));
+        if opts.fix_timelines {
+            s.push_str(&format!(",\n  \"timelines_reordered\": {}", json_list(&tl_reordered, "  ")));
+            s.push_str(&format!(",\n  \"timelines_refused\": {}", json_list(&tl_refused, "  ")));
+        }
         s.push_str("\n}");
         println!("{}", s);
         return Ok(if failed { 1 } else { 0 });
@@ -1066,7 +1123,7 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
             println!("  note: per-claim attribution (the `[^id]` footnotes of §5.1) is not recoverable from a v0.1 `# Citations` list — sources moved up, but which claim cited which was never encoded.");
         }
     }
-    if opts.fix_log_order {
+    if opts.fix_log_order || opts.fix_timelines {
         for rel in &log_reordered {
             println!("  \x1b[36m→ reordered\x1b[0m {}", rel);
         }
@@ -1074,6 +1131,15 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
             println!("  \x1b[31m✗ not reordered\x1b[0m {} — fix it by hand", msg);
         }
         println!("  reordered {} log.md file(s) newest first", log_reordered.len());
+    }
+    if opts.fix_timelines {
+        for rel in &tl_reordered {
+            println!("  \x1b[36m→ timelines\x1b[0m {}", rel);
+        }
+        for msg in &tl_refused {
+            println!("  \x1b[31m✗ timelines not sorted\x1b[0m {} — fix it by hand", msg);
+        }
+        println!("  sorted timelines newest first in {} file(s)", tl_reordered.len());
     }
     println!("OKF v{} conformance — {}", OKF_VERSION, bstr);
     println!("  concepts: {}   index.md: {}   log.md: {}", r.concepts, r.indexes, r.logs);

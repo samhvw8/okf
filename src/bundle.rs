@@ -22,6 +22,8 @@ pub struct Meta {
     pub stale_after: String,
     /// YYYY-MM-DD or YYYY-MM date from filename prefix or frontmatter (verified/generated).
     pub date: String,
+    /// HH:MM from the same frontmatter field as `date`, when it carries a time.
+    pub time: String,
 }
 
 impl Meta {
@@ -715,10 +717,13 @@ fn parse_meta(fm: &str) -> Meta {
     }
     let mut gen_date = String::new();
     let mut ver_date = String::new();
+    let (mut gen_time, mut ver_time, mut fm_time) = (String::new(), String::new(), String::new());
     if let Some(g) = val.get("generated") {
         if let Some(at) = g.get("at") {
-            if let Some(d) = extract_iso_date(&yv_scalar(at)) {
+            let s = yv_scalar(at);
+            if let Some(d) = extract_iso_date(&s) {
                 gen_date = d;
+                gen_time = extract_iso_time(&s).unwrap_or_default();
             }
         }
     }
@@ -726,16 +731,20 @@ fn parse_meta(fm: &str) -> Meta {
         match v {
             crate::yaml11::Yv::Map(_) => {
                 if let Some(at) = v.get("at") {
-                    if let Some(d) = extract_iso_date(&yv_scalar(at)) {
+                    let s = yv_scalar(at);
+                    if let Some(d) = extract_iso_date(&s) {
                         ver_date = d;
+                        ver_time = extract_iso_time(&s).unwrap_or_default();
                     }
                 }
             }
             crate::yaml11::Yv::Seq(items) => {
                 for item in items {
                     if let Some(at) = item.get("at") {
-                        if let Some(d) = extract_iso_date(&yv_scalar(at)) {
+                        let s = yv_scalar(at);
+                        if let Some(d) = extract_iso_date(&s) {
                             ver_date = d;
+                            ver_time = extract_iso_time(&s).unwrap_or_default();
                         }
                     }
                 }
@@ -745,18 +754,31 @@ fn parse_meta(fm: &str) -> Meta {
     }
     let mut fm_date = String::new();
     if let Some(v) = val.get("date") {
-        if let Some(d) = extract_iso_date(&yv_scalar(v)) {
+        let s = yv_scalar(v);
+        if let Some(d) = extract_iso_date(&s) {
             fm_date = d;
+            fm_time = extract_iso_time(&s).unwrap_or_default();
         }
     }
     if !fm_date.is_empty() {
-        m.date = fm_date;
+        (m.date, m.time) = (fm_date, fm_time);
     } else if !ver_date.is_empty() {
-        m.date = ver_date;
+        (m.date, m.time) = (ver_date, ver_time);
     } else if !gen_date.is_empty() {
-        m.date = gen_date;
+        (m.date, m.time) = (gen_date, gen_time);
     }
     m
+}
+
+/// HH:MM of a `YYYY-MM-DDTHH:MM...` (or space-separated) datetime.
+fn extract_iso_time(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    (b.len() >= 16
+        && extract_iso_date(s).is_some_and(|d| d.len() == 10)
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && [11, 12, 14, 15].iter().all(|&i| b[i].is_ascii_digit()))
+    .then(|| s[11..16].to_string())
 }
 
 fn extract_iso_date(s: &str) -> Option<String> {

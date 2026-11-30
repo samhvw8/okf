@@ -15,6 +15,7 @@ mod wake;
 mod init;
 mod pyc;
 mod validate;
+mod timeline;
 mod yaml11;
 mod guide;
 mod hook;
@@ -161,6 +162,10 @@ enum Cmd {
         /// Reorder log.md date sections newest first and merge repeated dates, then validate.
         #[arg(long)]
         fix_log_order: bool,
+        /// Sort every timeline newest first (log.md dates and timed entries, dated index entries,
+        /// dated lists, tables with a date column), keeping every line, then validate. Implies --fix-log-order.
+        #[arg(long)]
+        fix_timelines: bool,
         /// Print a JSON report.
         #[arg(long)]
         json: bool,
@@ -476,8 +481,8 @@ fn find_multi_bundle(
 
 fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
     match cli.cmd {
-        Cmd::Validate { dir, strict, max_warnings, migrate, fix_log_order, json } => {
-            let opts = validate::Opts { strict, max_warnings, migrate, fix_log_order, json };
+        Cmd::Validate { dir, strict, max_warnings, migrate, fix_log_order, fix_timelines, json } => {
+            let opts = validate::Opts { strict, max_warnings, migrate, fix_log_order, fix_timelines, json };
             std::process::exit(validate::run(&dir, &opts)?);
         }
         Cmd::Init { target, title, force, templates } => {

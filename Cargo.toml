@@ -1,6 +1,6 @@
 [package]
 name = "okf"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Read an OKF bundle the cheap way: a budgeted map, ranked section search, one-section reads, and log access without reading log.md"
 license = "MIT"
@@ -20,6 +20,10 @@ memmap2 = "0.9"
 smallvec = "1"
 mimalloc = "0.1"
 saphyr-parser = "0.4"
+
+[features]
+# Leaves out the checks the Python validator does not have (timelines), for the parity judge.
+python-parity = []
 
 [profile.release]
 lto = "fat"

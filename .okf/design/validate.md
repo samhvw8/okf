@@ -11,6 +11,7 @@ generated: { by: claude-code/claude-haiku-5-5, at: 2026-11-28T15:10:00Z }
 
 * `okf validate <bundle> [--strict] [--max-warnings N] [--migrate] [--json]`: the checks, messages, exit codes, plain output and JSON of upstream `skills/validate/scripts/okf_validate.py` (`c6591ec`, MIT) plus the local hub's `log.md` ordering and duplicate-date warnings (§9). `--max-warnings` accepts negative integers (`-1` always fails).
 * `okf validate ... --fix-log-order`: ported verbatim from the local hub `okf_validate.py`. Sorts `log.md` date sections newest first, merges repeated dates by the log's main direction (`rising > falling`), normalizes `\n\n` spacing, verifies no non-blank lines are lost, leaves already-ordered logs byte-identical, and refuses logs containing a fenced code block, a non-ISO `## ` heading, unreadable/non-UTF-8 content, or a symlink escaping the bundle. Emits `log_reordered` and `log_refused` in JSON and `✗ not reordered ... — fix it by hand` in plain output.
+* **Timelines (0.2.2, not in the Python validator):** `src/timeline.rs` warns once per timeline that is not newest first (`timeline — ...`): dated index entries, dated lists in a concept, tables with a `Date`/`When`/`Day` column, and the timed entries (`* HH:MM **Type**:`) under one `log.md` date. Items on the same date compare only when both carry a time; untimed same-date entries (72 of 79 real logs) are never flagged. `--fix-timelines` sorts them in place, runs `--fix-log-order` first, keeps every line (asserted), moves an undated concept bullet with the dated bullet above it, keeps undated index entries and table rows in their slots, skips numbered steps, fences and frontmatter, and refuses CRLF files. On copies of 79 real bundles it found 20 oldest-first timelines (12 tables, 6 lists, 2 indexes) and left 0 after the fix, with no other warning changed. `okf log add` stamps `HH:MM`; `okf index` writes `YYYY-MM-DDTHH:MM` (from the dated field) when two dated concepts share a date.
 * `okf init <dir> [--title T] [--force] [--templates DIR]`: the starter bundle of `okf_init.py`. `yaml_scalar` double-quotes and escapes control characters (`\n`, `\r`, `\t`, etc.) so titles with newlines or tabs always emit valid YAML. Refuses to write through symlinks escaping the target directory.
 * `okf template <name> [--templates DIR]`: prints one template file.
 
@@ -24,6 +25,8 @@ The templates are files, read at run time, never embedded. Lookup: `--templates 
 * **Python string semantics.** `splitlines`, `strip`, `str()`, `repr()`, `json.dumps` (ASCII escapes) and the UTF-8 decode message are copied in `src/pyc.rs`.
 
 # How it is judged
+
+The parity judge (`validate_diff`) runs a build with the `python-parity` feature, which leaves the timeline checks out, so it still compares okf with the Python validator alone: 0 of 2,672 comparisons differ (2026-11-29). The timeline checks have their own unit and CLI tests.
 
 `eval/validate_diff.py` runs both tools on the same path string and compares exit code, stdout and stderr. Groups:
 

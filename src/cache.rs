@@ -552,6 +552,8 @@ fn decode_doc_meta(bytes: &[u8]) -> Option<CachedDocMeta> {
             superseded_by,
             stale_after,
             date,
+            // Not cached: only `okf index` reads it, from a fresh parse.
+            time: String::new(),
         },
         links,
         near,
