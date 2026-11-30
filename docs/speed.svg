@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="566" viewBox="0 0 760 566" role="img" aria-label="Time per run, against the tool it replaced">
+<title>Time per run, against the tool it replaced</title>
+<style>
+  svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .bg { fill: #ffffff; } .t { fill: #191919; font-size: 17px; font-weight: 600; } .s { fill: #666666; font-size: 13px; }
+  .lbl { fill: #191919; font-size: 13px; } .sub, .tick, .note { fill: #666666; font-size: 12px; } .grp { fill: #666666; font-size: 11px; font-weight: 600; }
+  .val { fill: #191919; font-size: 12.5px; font-variant-numeric: tabular-nums; } .win { fill: #191919; font-weight: 600; } .leg { fill: #191919; font-size: 12.5px; }
+  .old { fill: #f47230; } .new { fill: #257de0; } .grid { stroke: #e6e6e6; stroke-width: 1; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #0d1117; } .t, .lbl, .val, .win, .leg { fill: #efefef; } .s, .sub, .tick, .note, .grp { fill: #9c9c9c; }
+    .old { fill: #e76624; } .new { fill: #338ced; } .grid { stroke: #30363d; }
+  }
+</style>
+<rect class="bg" width="760" height="566" rx="10"/>
+<text class="t" x="16" y="34">Time per run, against the tool it replaced</text><text class="s" x="16" y="56">Bar length is time relative to the old tool (old = 100%); hyperfine mean of 10 runs (115 MB stop: one run)</text>
+<g transform="translate(16,80)"><rect class="old" x="0" y="-10" width="12" height="12" rx="3"/><text class="leg" x="18" y="0">old tool</text><rect class="new" x="94.4" y="-10" width="12" height="12" rx="3"/><text class="leg" x="112.4" y="0">okf</text></g><g transform="translate(0,22)"><line class="grid" x1="210" x2="210" y1="86" y2="502"/><text class="tick" x="210" y="520" text-anchor="middle">0%</text><line class="grid" x1="310" x2="310" y1="86" y2="502"/><text class="tick" x="310" y="520" text-anchor="middle">25%</text><line class="grid" x1="410" x2="410" y1="86" y2="502"/><text class="tick" x="410" y="520" text-anchor="middle">50%</text><line class="grid" x1="510" x2="510" y1="86" y2="502"/><text class="tick" x="510" y="520" text-anchor="middle">75%</text><line class="grid" x1="610" x2="610" y1="86" y2="502"/><text class="tick" x="610" y="520" text-anchor="middle">100%</text><text class="grp" x="16" y="106">validate · okf_validate.py → okf validate</text>
+<text class="lbl" x="198" y="141" text-anchor="end">35 files</text>
+<path class="old" d="M210,118 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="131">79 ms</text>
+<path class="new" d="M210,138 h45.68314321926489 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.68314321926489 z"/>
+<text class="val" x="267.6831432192649" y="151">10 ms <tspan class="win">8x faster</tspan></text>
+<text class="lbl" x="198" y="201" text-anchor="end">81 files</text>
+<path class="old" d="M210,178 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="191">156 ms</text>
+<path class="new" d="M210,198 h54.46153846153846 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-54.46153846153846 z"/>
+<text class="val" x="276.46153846153845" y="211">23 ms <tspan class="win">7x faster</tspan></text>
+<text class="lbl" x="198" y="261" text-anchor="end">640 files</text>
+<path class="old" d="M210,238 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="251">644 ms</text>
+<path class="new" d="M210,258 h46.91586463831108 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-46.91586463831108 z"/>
+<text class="val" x="268.91586463831106" y="271">82 ms <tspan class="win">8x faster</tspan></text>
+<text class="grp" x="16" y="326">hooks · bash scripts → okf hook</text>
+<text class="lbl" x="198" y="361" text-anchor="end">Session start</text>
+<path class="old" d="M210,338 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="351">46 ms</text>
+<path class="new" d="M210,358 h25.310344827586206 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-25.310344827586206 z"/>
+<text class="val" x="247.31034482758622" y="371">3.4 ms <tspan class="win">14x faster</tspan></text>
+<text class="lbl" x="198" y="421" text-anchor="end">Stop, 3 MB session</text>
+<path class="old" d="M210,398 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="411">275 ms</text>
+<path class="new" d="M210,418 h43.05882352941177 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-43.05882352941177 z"/>
+<text class="val" x="265.05882352941177" y="431">32 ms <tspan class="win">8x faster</tspan></text>
+<text class="lbl" x="198" y="481" text-anchor="end">Stop, 115 MB session</text>
+<path class="old" d="M210,458 h396 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-396 z"/>
+<text class="val" x="618" y="471">11.8 s</text>
+<path class="new" d="M210,478 h108.54237288135593 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-108.54237288135593 z"/>
+<text class="val" x="330.54237288135596" y="491">3.3 s <tspan class="win">3.6x faster</tspan></text>
+</g>
+</svg>

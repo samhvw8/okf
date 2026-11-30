@@ -2,6 +2,10 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-11-30
+* 15:53 **Update**: README charts (docs/tokens.svg, accuracy.svg, speed.svg) for okf vs grep, okf_validate.py and the bash hooks — [okf vs the tools it replaced](/results/2026-11-30-okf-vs-old-tools.md).
+* 15:40 **Update**: README gets a "What you gain" section: okf find vs grep, okf validate vs okf_validate.py, okf hooks vs the bash hooks, with measured numbers — [okf vs the tools it replaced](/results/2026-11-30-okf-vs-old-tools.md).
+
 ## 2026-11-29
 * 21:23 **Fix**: okf hook stop: tool calls a Claude Code REPL script wrote (virtual transcript entries, stamped at settle) get a window from the script's start (repl-eval settle event, else the latest REPL call), so a bundle update early in a long script counts; replayed on the real transcript, the false block on src/bundle.rs, src/index.rs and src/timeline.rs is gone and the missed src/hook/stop.rs change is caught — [hooks, spec and guide](/design/hooks-spec-guide.md).
 * 21:02 **Update**: Timelines are newest first, checked like log.md: okf validate warns on oldest-first dated index entries, dated lists, date tables and timed log entries; --fix-timelines sorts them; okf log add stamps HH:MM and okf index writes YYYY-MM-DDTHH:MM when two dated concepts share a date; the guide says so (same date, add the time). Version 0.2.2 — [validate](/design/validate.md).

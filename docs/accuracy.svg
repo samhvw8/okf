@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="446" viewBox="0 0 760 446" role="img" aria-label="Does it find the right file?">
+<title>Does it find the right file?</title>
+<style>
+  svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .bg { fill: #ffffff; } .t { fill: #191919; font-size: 17px; font-weight: 600; } .s { fill: #666666; font-size: 13px; }
+  .lbl { fill: #191919; font-size: 13px; } .sub, .tick, .note { fill: #666666; font-size: 12px; } .grp { fill: #666666; font-size: 11px; font-weight: 600; }
+  .val { fill: #191919; font-size: 12.5px; font-variant-numeric: tabular-nums; } .win { fill: #191919; font-weight: 600; } .leg { fill: #191919; font-size: 12.5px; }
+  .old { fill: #f47230; } .new { fill: #257de0; } .grid { stroke: #e6e6e6; stroke-width: 1; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #0d1117; } .t, .lbl, .val, .win, .leg { fill: #efefef; } .s, .sub, .tick, .note, .grp { fill: #9c9c9c; }
+    .old { fill: #e76624; } .new { fill: #338ced; } .grid { stroke: #30363d; }
+  }
+</style>
+<rect class="bg" width="760" height="446" rx="10"/>
+<text class="t" x="16" y="34">Does it find the right file?</text><text class="s" x="16" y="56">Share of lookups where the file the agent opened ranked first, or in the top 5</text>
+<g transform="translate(16,80)"><rect class="old" x="0" y="-10" width="12" height="12" rx="3"/><text class="leg" x="18" y="0">grep</text><rect class="new" x="65.2" y="-10" width="12" height="12" rx="3"/><text class="leg" x="83.2" y="0">okf find</text></g><g transform="translate(0,22)"><line class="grid" x1="210" x2="210" y1="86" y2="382"/><text class="tick" x="210" y="400" text-anchor="middle">0%</text><line class="grid" x1="310" x2="310" y1="86" y2="382"/><text class="tick" x="310" y="400" text-anchor="middle">25%</text><line class="grid" x1="410" x2="410" y1="86" y2="382"/><text class="tick" x="410" y="400" text-anchor="middle">50%</text><line class="grid" x1="510" x2="510" y1="86" y2="382"/><text class="tick" x="510" y="400" text-anchor="middle">75%</text><line class="grid" x1="610" x2="610" y1="86" y2="382"/><text class="tick" x="610" y="400" text-anchor="middle">100%</text><text class="grp" x="16" y="106">Agent searches · n = 171</text>
+<text class="lbl" x="198" y="141" text-anchor="end">Ranked first</text>
+<path class="old" d="M210,118 h202 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-202 z"/>
+<text class="val" x="424" y="131">51.5%</text>
+<path class="new" d="M210,138 h204 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-204 z"/>
+<text class="val" x="426" y="151">52.0%</text>
+<text class="lbl" x="198" y="201" text-anchor="end">In top 5</text>
+<path class="old" d="M210,178 h288.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-288.4 z"/>
+<text class="val" x="510.4" y="191">73.1%</text>
+<path class="new" d="M210,198 h307.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-307.2 z"/>
+<text class="val" x="529.2" y="211">77.8% <tspan class="win">+4.7</tspan></text>
+<text class="grp" x="16" y="266">Task messages · n = 416</text>
+<text class="lbl" x="198" y="301" text-anchor="end">Ranked first</text>
+<path class="old" d="M210,278 h154.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-154.8 z"/>
+<text class="val" x="376.8" y="291">39.7%</text>
+<path class="new" d="M210,298 h171.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-171.2 z"/>
+<text class="val" x="393.2" y="311">43.8% <tspan class="win">+4.1</tspan></text>
+<text class="lbl" x="198" y="361" text-anchor="end">In top 5</text>
+<path class="old" d="M210,338 h267.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-267.2 z"/>
+<text class="val" x="489.2" y="351">67.8%</text>
+<path class="new" d="M210,358 h296.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-296.8 z"/>
+<text class="val" x="518.8" y="371">75.2% <tspan class="win">+7.4</tspan></text>
+</g>
+</svg>

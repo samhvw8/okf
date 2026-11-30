@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="264" viewBox="0 0 760 264" role="img" aria-label="Tokens an agent reads to reach the right file">
+<title>Tokens an agent reads to reach the right file</title>
+<style>
+  svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .bg { fill: #ffffff; } .t { fill: #191919; font-size: 17px; font-weight: 600; } .s { fill: #666666; font-size: 13px; }
+  .lbl { fill: #191919; font-size: 13px; } .sub, .tick, .note { fill: #666666; font-size: 12px; } .grp { fill: #666666; font-size: 11px; font-weight: 600; }
+  .val { fill: #191919; font-size: 12.5px; font-variant-numeric: tabular-nums; } .win { fill: #191919; font-weight: 600; } .leg { fill: #191919; font-size: 12.5px; }
+  .old { fill: #f47230; } .new { fill: #257de0; } .grid { stroke: #e6e6e6; stroke-width: 1; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #0d1117; } .t, .lbl, .val, .win, .leg { fill: #efefef; } .s, .sub, .tick, .note, .grp { fill: #9c9c9c; }
+    .old { fill: #e76624; } .new { fill: #338ced; } .grid { stroke: #30363d; }
+  }
+</style>
+<rect class="bg" width="760" height="264" rx="10"/>
+<text class="t" x="16" y="34">Tokens an agent reads to reach the right file</text><text class="s" x="16" y="56">Median per lookup, replayed from real Claude Code sessions (held-out bundles)</text>
+<g transform="translate(16,80)"><rect class="old" x="0" y="-10" width="12" height="12" rx="3"/><text class="leg" x="18" y="0">grep</text><rect class="new" x="65.2" y="-10" width="12" height="12" rx="3"/><text class="leg" x="83.2" y="0">okf find</text></g><g transform="translate(0,22)"><line class="grid" x1="210" x2="210" y1="86" y2="200"/><text class="tick" x="210" y="218" text-anchor="middle">0</text><line class="grid" x1="343.33333333333337" x2="343.33333333333337" y1="86" y2="200"/><text class="tick" x="343.33333333333337" y="218" text-anchor="middle">4,000</text><line class="grid" x1="476.6666666666667" x2="476.6666666666667" y1="86" y2="200"/><text class="tick" x="476.6666666666667" y="218" text-anchor="middle">8,000</text><line class="grid" x1="610" x2="610" y1="86" y2="200"/><text class="tick" x="610" y="218" text-anchor="middle">12,000</text><text class="lbl" x="198" y="119" text-anchor="end">Agent searches</text>
+<text class="sub" x="198" y="135" text-anchor="end">n = 171</text>
+<path class="old" d="M210,96 h251 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-251 z"/>
+<text class="val" x="473" y="109">7,650</text>
+<path class="new" d="M210,116 h63.099999999999994 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-63.099999999999994 z"/>
+<text class="val" x="285.1" y="129">2,013 <tspan class="win">−74%</tspan></text>
+<text class="lbl" x="198" y="179" text-anchor="end">Task messages</text>
+<text class="sub" x="198" y="195" text-anchor="end">n = 416</text>
+<path class="old" d="M210,156 h393.73333333333335 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-393.73333333333335 z"/>
+<text class="val" x="615.7333333333333" y="169">11,932</text>
+<path class="new" d="M210,176 h86.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-86.2 z"/>
+<text class="val" x="308.2" y="189">2,706 <tspan class="win">−77%</tspan></text>
+</g>
+</svg>
