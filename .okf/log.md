@@ -3,6 +3,9 @@
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
 ## 2026-12-03
+* 17:24 **Update**: Release 0.3.2: the session-start hook line for `okf stale` says added, changed or deleted; the skill's search-scope reference points at the example config files.
+* 17:23 **Addition**: Added `examples/okf.config.user.toml` and `examples/okf.config.project.toml`, linked from the README; a test (`the_example_config_files_are_valid`) runs `okf config` on both.
+* 11:14 **Update**: `okf stale` marks each file `added`, `changed` or `deleted` since the knowledge it is compared with, finds deleted files from git, and counts a submodule as one entry. Checked on 85 bundles: same files and times as 0.3.1, and 554 of 554 sampled marks agree with git's trees. Also proven live: `claude plugin install okf@okf` from the public marketplace, and an agy turn with the okf plugin (all three hooks ran).
 * 07:48 **Fix**: okf install with ccp: an item ccp already has is updated and linked, not installed again (0.3.0 failed there); okf uninstall names the profile for ccp unlink; version 0.3.1 — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
 * 07:30 **Addition**: The skill takes /okf setup, update, init, stale, changed and validate (skills/okf/reference/commands.md); the session-start text names okf changed and okf stale; the README has a quick start and a prompt to give an agent; version 0.3.0 — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
 * 06:52 **Addition**: okf install also covers Codex (the same plugin, through codex plugin) and pi (an extension file and the skill); --harness takes ccp as a name — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
