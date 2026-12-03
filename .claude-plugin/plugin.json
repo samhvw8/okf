@@ -1,6 +1,6 @@
 {
   "name": "okf",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Read and maintain OKF knowledge bundles: the okf skill, and hooks that point each session at the project's bundle, add matching concepts to a prompt, and check the bundle before a stop. Needs the okf binary on PATH.",
   "homepage": "https://github.com/samhvw8/okf",
   "repository": "https://github.com/samhvw8/okf",

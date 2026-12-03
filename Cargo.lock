@@ -404,13 +404,14 @@ dependencies = [
 
 [[package]]
 name = "okf"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "chrono",
  "clap",
  "ignore",
+ "libc",
  "memmap2",
  "mimalloc",
  "rayon",

@@ -86,9 +86,24 @@ fn mtime(p: &Path) -> Option<i64> {
 }
 
 /// The creation time of a file, where the file system records one.
+#[cfg(not(target_os = "linux"))]
 fn born(p: &Path) -> Option<i64> {
     let m = std::fs::metadata(p).ok()?.created().ok()?;
     Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+/// The creation time of a file, where the file system records one. The statx call is made
+/// here because std gives no creation time on a musl build, and the release binaries are musl.
+#[cfg(target_os = "linux")]
+fn born(p: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statx is a plain struct of integers, so all zeroes is a valid value.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a NUL-terminated string that outlives the call, and st is a
+    // writable statx struct; the kernel writes only inside it.
+    let r = unsafe { libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_BTIME, &mut st as *mut libc::statx) };
+    (r == 0 && st.stx_mask & libc::STATX_BTIME != 0).then_some(st.stx_btime.tv_sec)
 }
 
 /// A folder below the project that holds a bundle of its own, on the way to the file.
