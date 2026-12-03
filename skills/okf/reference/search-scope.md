@@ -22,6 +22,8 @@ also = ["libs/shared/.okf"]  # extra bundles inside this folder
 always = false               # optional: do not add the user's always list here
 ```
 
+Both files, with a comment on each line, are in the okf repo: `examples/okf.config.user.toml` and `examples/okf.config.project.toml` (https://github.com/samhvw8/okf/tree/main/examples). Start from them when you propose a file.
+
 - A bundle path is a `.okf` folder, a project folder that holds `.okf`, or a folder whose `index.md` has `okf_version` (a bundle root with no `.okf`).
 - User file: paths are absolute or start with `~/`.
 - Project file: `also` paths are relative and must stay inside the project folder. No absolute path, no `~`, no `..` or symlink that leaves it. It cannot list `always` bundles, only `always = false`.

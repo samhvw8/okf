@@ -1,0 +1,13 @@
+# Example project file for okf. Copy it to <project>/okf.config.toml.
+# It governs that folder and the folders below it, until a nearer okf.config.toml.
+# It can name only paths inside its own folder. Check the result with: okf config
+
+# Also search the bundles this many levels below the project folder (0 to 4).
+# It wins over the user file's default.
+children = 1
+
+# Extra bundles inside this project. Relative paths only: no absolute path, no ~, no ..
+also = ["libs/shared/.okf"]
+
+# Do not add the user's always list in this project.
+# always = false

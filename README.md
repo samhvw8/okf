@@ -10,7 +10,7 @@ okf index                     # add concepts missing from each folder's index.md
 okf index --adopt             # take over a hand-written index: generate the list inside <!-- okf:index --> markers
 okf index --check             # exit 1 if any concept is missing from its index
 okf changed --since 8h        # files and sections that changed, in every bundle searched here
-okf stale                     # code that changed after the knowledge that describes it (follows .gitignore)
+okf stale                     # code added, changed or deleted after the knowledge that describes it (follows .gitignore)
 okf log tail                  # newest log entries
 okf log add --type Fix "..."  # an entry at the top of today, stamped with the local HH:MM
 okf log --none "refactor"     # satisfy stop hook without touching log.md
@@ -170,6 +170,8 @@ children = 1                 # also search bundles one level down
 also = ["libs/shared/.okf"]  # extra bundles inside this project
 always = false               # do not add the user's always list here
 ```
+
+Two files to copy and edit: [`examples/okf.config.user.toml`](examples/okf.config.user.toml) and [`examples/okf.config.project.toml`](examples/okf.config.project.toml). A test checks that both are valid.
 
 A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1). With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
 

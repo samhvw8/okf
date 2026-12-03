@@ -645,6 +645,30 @@ fn okf_config_prints_files_bundles_reasons_and_errors() {
     assert!(o.status.success() && v["bundles"].to_string().contains("infra/.okf") && !v["bundles"].to_string().contains("/kb"), "{v}");
 }
 
+/// The example files in examples/ are valid, and give the set their comments say.
+#[test]
+fn the_example_config_files_are_valid() {
+    let w = World::new("examples");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    write(&w.at("notes/knowledge/index.md"), "---\nokf_version: '0.2'\n---\n# Index\n");
+    w.user(&fs::read_to_string(repo.join("examples/okf.config.user.toml")).unwrap());
+    let project = fs::read_to_string(repo.join("examples/okf.config.project.toml")).unwrap();
+    write(&w.at("work/app/okf.config.toml"), &project);
+    let (v, o) = w.config(&w.at("work/app"));
+    assert!(o.status.success(), "{v}\n{}", err(&o));
+    assert_eq!(v["files"].as_array().unwrap().len(), 2, "{v}");
+    assert!(v["files"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{v}");
+    assert!(v["symlink_guard"] == true && v["children"] == 1, "{v}");
+    let set = w.set(&w.at("work/app"));
+    for want in ["notes/knowledge", "infra/.okf", "work/app/.okf", "work/app/svc/.okf", "work/app/libs/shared/.okf"] {
+        assert!(set.iter().any(|m| m.ends_with(want)), "lacks {want}: {set:?}");
+    }
+    // The commented line, turned on: the always list is gone in this project.
+    write(&w.at("work/app/okf.config.toml"), &project.replace("# always = false", "always = false"));
+    let set = w.set(&w.at("work/app"));
+    assert!(!set.iter().any(|m| m.ends_with("notes/knowledge") || m.ends_with("infra/.okf")) && set.iter().any(|m| m.ends_with("libs/shared/.okf")), "{set:?}");
+}
+
 fn concept(title: &str, kw: &str) -> String {
     format!("---\ntype: Reference\ntitle: {title}\ndescription: Notes on {title}.\nkeywords: [{kw}]\n---\n# Notes\n{title}: how it works and why. Terms: {kw}.\n")
 }

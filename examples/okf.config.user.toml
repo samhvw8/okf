@@ -1,0 +1,17 @@
+# Example user file for okf: which bundles `okf find` and the prompt hook search.
+# Copy it to ~/.config/okf.config.toml (or $XDG_CONFIG_HOME/okf.config.toml) and edit the paths.
+# okf only reads this file. Check the result with: okf config
+
+# Bundles searched from every folder. A path is absolute or starts with ~/.
+# It names a .okf folder, a project folder that holds .okf, or a bundle root
+# (a folder whose index.md has okf_version).
+always = ["~/notes/knowledge", "~/infra/.okf"]
+
+# How many levels of child bundles a folder searches by default (0 to 4).
+# 0: only the folder's own bundle, plus the always list.
+children = 0
+
+# On by default: a symlink inside a bundle that leads out of the bundle is not read.
+# Set it to false only when a bundle of yours links to outside files on purpose.
+# It is machine-wide, so a cloned repo's bundle could then read any file you can read.
+# symlink_guard = false
