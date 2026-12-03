@@ -47,9 +47,10 @@ fn show_section_includes_subsections_only() {
 #[test]
 fn fenced_hash_is_not_a_heading() {
     let d = bundle();
-    let out = okf(&d, &["show", "auth/task-lifecycle.md"]);
-    assert!(out.contains("#states"), "{out}");
-    assert!(!out.contains("#not-a-heading"), "{out}");
+    assert!(okf(&d, &["show", "auth/task-lifecycle.md#states"]).contains("queued, running, done."));
+    let o = Command::new(env!("CARGO_BIN_EXE_okf")).arg("--bundle").arg(&d.path).args(["show", "auth/task-lifecycle.md#not-a-heading"]).output().unwrap();
+    assert!(!o.status.success(), "a # line inside a fence must not be a section");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no section #not-a-heading"));
 }
 
 #[test]
@@ -804,6 +805,7 @@ fn find_multi_bundle_workspace_root() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_okf"))
         .current_dir(&ws.path)
         .env("OKF_CACHE", "off")
+        .env("XDG_CONFIG_HOME", NO_USER_CONFIG)
         .args(["find", "Kafka consumer"])
         .output()
         .unwrap();
@@ -1206,4 +1208,894 @@ fn bundle_find_reads_bom_frontmatter() {
     );
     let out = okf_env(&d, &["find", "zebras"], &[("OKF_CACHE", "off")]);
     assert!(out.contains("Bom Title"), "{out}");
+}
+
+/// A project folder with a bundle in "proj/.okf", for commands run without --bundle.
+fn project() -> tempdir::Dir {
+    let d = tempdir::Dir::new();
+    d.write("proj/.okf/index.md", "# Demo\n\n* [Deploy](runbooks/deploy.md) - How to ship.\n");
+    d.write("proj/.okf/runbooks/deploy.md", "---\ntype: Playbook\ntitle: Deploy runbook\ndescription: Manual deploys.\n---\n\n# Steps\n\nRun mise run web:deploy then check /api/health.\n\n# Notes\n\nKeep the old build id.\n");
+    d.write("proj/.okf/log.md", "# Update Log\n\n## 2026-01-02\n* **Update**: the zorblat mod moved to its fork.\n");
+    d.write("elsewhere/readme.txt", "no bundle here\n");
+    d
+}
+
+/// A folder that does not exist: the developer's own ~/.config/okf.config.toml must not
+/// change what these tests search (tests/config.rs covers the config).
+const NO_USER_CONFIG: &str = "/nonexistent-okf-test-config";
+
+fn okf_in(cwd: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_okf"));
+    cmd.env_remove("OKF_CACHE_DIR").env("XDG_CONFIG_HOME", NO_USER_CONFIG).current_dir(cwd).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn show_infers_the_bundle_from_a_path_into_another_bundle() {
+    let d = project();
+    let root = d.path.canonicalize().unwrap();
+    let away = root.join("elsewhere");
+    let abs = root.join("proj/.okf/runbooks/deploy.md");
+    let abs = abs.to_str().unwrap();
+    // No bundle from the cwd: a bundle-relative path still fails as before.
+    let o = okf_in(&away, &["show", "runbooks/deploy.md"], &[]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("pass --bundle"));
+    // Absolute path: the short file prints whole, under the typed path.
+    let o = okf_in(&away, &["show", abs], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(s.starts_with(&format!("── {abs}: Deploy runbook (")) && s.contains("web:deploy"), "{s}");
+    // #section on such a path.
+    let o = okf_in(&away, &["show", &format!("{abs}#steps")], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && s.contains("web:deploy") && !s.contains("old build id"), "{s}");
+    // cwd-relative path.
+    let o = okf_in(&root, &["show", "proj/.okf/runbooks/deploy.md#notes"], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && s.contains("old build id"), "{s}{}", String::from_utf8_lossy(&o.stderr));
+    // ~-relative path.
+    let o = okf_in(&away, &["show", "~/proj/.okf/runbooks/deploy.md#notes"], &[("HOME", root.to_str().unwrap())]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && s.contains("old build id"), "{s}{}", String::from_utf8_lossy(&o.stderr));
+    // A file that is not there names the inferred bundle.
+    let o = okf_in(&away, &["show", &format!("{abs}x")], &[]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot read runbooks/deploy.mdx"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn show_explicit_bundle_wins_over_the_path() {
+    let d = project();
+    let root = d.path.canonicalize().unwrap();
+    let other = bundle();
+    let other_path = other.path.to_str().unwrap();
+    // cwd/.okf is the project bundle, but --bundle names another one.
+    let o = okf_in(&root.join("proj"), &["--bundle", other_path, "show", ".okf/runbooks/deploy.md#rollback"], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && s.contains("Redeploy the previous build id"), "{s}{}", String::from_utf8_lossy(&o.stderr));
+    // The header of a plain bundle-relative show is unchanged.
+    let o = okf_in(&root.join("proj"), &["show", ".okf/runbooks/deploy.md"], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(s.starts_with("── runbooks/deploy.md: Deploy runbook ("), "{s}");
+}
+
+#[test]
+fn show_prints_a_line_range() {
+    let d = bundle();
+    let whole = std::fs::read_to_string(d.path.join("runbooks/deploy.md")).unwrap();
+    let lines: Vec<&str> = whole.lines().collect();
+    let n = lines.len();
+    let out = okf(&d, &["show", "runbooks/deploy.md:8-10"]);
+    let mut got = out.lines();
+    let head = got.next().unwrap();
+    assert!(head.starts_with(&format!("── runbooks/deploy.md (lines 8-10 of {n}, ~")), "{out}");
+    assert_eq!(got.collect::<Vec<_>>(), lines[7..10].to_vec(), "{out}");
+    // The end is clamped to the file; a start of 0 is line 1.
+    let out = okf(&d, &["show", "runbooks/deploy.md:14-999"]);
+    assert!(out.starts_with(&format!("── runbooks/deploy.md (lines 14-{n} of {n}, ~")), "{out}");
+    assert_eq!(out.lines().count(), 1 + n - 13, "{out}");
+    let out = okf(&d, &["show", "runbooks/deploy.md:0-2"]);
+    assert!(out.starts_with(&format!("── runbooks/deploy.md (lines 1-2 of {n}, ~")), "{out}");
+    // One line.
+    let out = okf(&d, &["show", "runbooks/deploy.md:8"]);
+    assert_eq!(out.lines().nth(1), Some(lines[7]), "{out}");
+    // Bad ranges are errors that say how to write one.
+    for bad in ["runbooks/deploy.md:0", "runbooks/deploy.md:0-0", "runbooks/deploy.md:5-2", "runbooks/deploy.md:x-3", "runbooks/deploy.md:3-", "runbooks/deploy.md:900-901", "runbooks/deploy.md:2-4#steps"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_okf")).arg("--bundle").arg(&d.path).args(["show", bad]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{bad} should fail");
+        assert!(err.contains("line") && !err.contains("cannot read"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn show_opens_a_file_with_a_colon_in_its_name() {
+    let d = bundle();
+    d.write("design/adr:001-cache.md", "---\ntype: Decision\ntitle: Cache ADR\ndescription: Why we cache.\n---\n\n# Context\n\nThe flumph cache.\n\n# Decision\n\nKeep it.\n");
+    d.write("design/notes:12.md", "---\ntype: Note\ntitle: Twelve\ndescription: A name that ends like a line number.\n---\n\n# Body\n\nGrelbin.\n");
+    // okf find prints the name; okf show takes it as printed.
+    let found = okf(&d, &["find", "flumph"]);
+    assert!(found.starts_with("design/adr:001-cache.md#context"), "{found}");
+    assert!(okf(&d, &["show", "design/adr:001-cache.md"]).contains("Keep it."));
+    assert!(okf(&d, &["show", "design/adr:001-cache.md#context"]).contains("The flumph cache."));
+    assert!(okf(&d, &["show", "design/adr:001-cache.md", "--all"]).contains("Keep it."));
+    // A line range on such a file, and a file whose name ends in :N.
+    let out = okf(&d, &["show", "design/adr:001-cache.md:9-9"]);
+    assert_eq!(out.lines().nth(1), Some("The flumph cache."), "{out}");
+    assert!(okf(&d, &["show", "design/notes:12.md"]).contains("Grelbin."));
+    assert!(okf(&d, &["show", "design/notes:12.md#body"]).contains("Grelbin."));
+}
+
+#[test]
+fn show_line_range_works_on_a_path_into_another_bundle() {
+    let d = project();
+    let root = d.path.canonicalize().unwrap();
+    let abs = root.join("proj/.okf/runbooks/deploy.md");
+    let o = okf_in(&root.join("elsewhere"), &["show", &format!("{}:9-9", abs.display())], &[]);
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(s.lines().nth(1), Some("Run mise run web:deploy then check /api/health."), "{s}");
+    assert!(s.starts_with(&format!("── {} (lines 9-9 of 13, ~", abs.display())), "{s}");
+}
+
+#[test]
+fn find_with_no_match_falls_back_to_the_log() {
+    for cache in ["on", "off"] {
+        let d = bundle();
+        d.write("log.md", "# Update Log\n\n## 2026-01-03\n* **Update**: the zorblat mod moved to its fork.\n\n## 2026-01-02\n* **Update**: [deploy](/runbooks/deploy.md) - added rollback.\n");
+        let env = [("OKF_CACHE", cache)];
+        let out = okf_env(&d, &["find", "zorblat"], &env);
+        let mut l = out.lines();
+        let first = l.next().unwrap();
+        assert!(first.starts_with("No match for \"zorblat\" in concepts") && first.contains("log.md"), "{cache}: {out}");
+        assert!(l.next().unwrap().starts_with("log.md#2026-01-03"), "{cache}: {out}");
+        assert!(out.contains("Read the best: okf show log.md#2026-01-03"), "{cache}: {out}");
+        // The fallback prints what --log prints, under one more line.
+        let with_log = okf_env(&d, &["find", "zorblat", "--log"], &env);
+        assert_eq!(out.split_once('\n').unwrap().1, with_log, "{cache}");
+        // Nothing in the log either: today's text.
+        let none = okf_env(&d, &["find", "zzzznonexistentterm"], &env);
+        assert!(none.starts_with("No match for \"zzzznonexistentterm\" in ") && none.contains("Try other words, or: okf wake"), "{cache}: {none}");
+        assert_eq!(none.lines().count(), 1, "{cache}: {none}");
+        // A concept match never pulls the log in.
+        let hit = okf_env(&d, &["find", "rollback"], &env);
+        assert!(!hit.contains("log.md"), "{cache}: {hit}");
+        // JSON and batch are unchanged.
+        assert_eq!(okf_env(&d, &["find", "zorblat", "--json"], &env).trim(), "[]", "{cache}");
+        let v = batch_one(&d, "zorblat", false);
+        assert_eq!(v["files"].as_array().unwrap().len(), 0, "{cache}: {v}");
+    }
+}
+
+#[test]
+fn session_start_and_guide_name_the_cheap_habits() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let d = project();
+    let payload = format!("{{\"cwd\":\"{}\"}}", d.path.join("proj").display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_okf"))
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .args(["hook", "session-start", "--no-step-aside"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    let hook = String::from_utf8_lossy(&o.stdout).into_owned();
+    let guide = String::from_utf8_lossy(&run_okf(&["guide"]).stdout).into_owned();
+    for (name, text) in [("session-start", &hook), ("guide", &guide)] {
+        for want in ["head", "tail", "okf log add", "A-B", "another bundle", "`okf find --all-bundles` searches the bundles of the enclosing workspace."] {
+            assert!(text.contains(want), "{name} lacks {want:?}: {text}");
+        }
+    }
+    // The guide's reading habits, sentence by sentence.
+    for want in [
+        "- `okf show <path>` prints a short file whole (up to 100 lines) and a longer file's outline, `okf show <path#section>` one section, and `okf show <path>:A-B` a line range (1-based, inclusive), for example before an edit. Several targets go in one call: `okf show a.md#steps b.md c.md:10-20`.",
+        "- `okf show` also takes a filesystem path in another bundle (`okf show ~/other/.okf/runbooks/deploy.md#steps`); `okf find --all-bundles` searches the bundles of the enclosing workspace.",
+        "- `okf config` prints the bundles `okf find` and the prompt hook search in this folder, and why each is there. An `okf.config.toml` in `~/.config` or in a project folder sets them.",
+        "- `okf find --query '<query>'` takes one string with weights and filters: `word^3` counts 3 times as much, `+word` must be in a hit, `-word` must not, `\"a b\"` must be there literally. Example: `okf find --query 'oauth^3 +pkce -jwt \"token rotation\"'`. Use it when plain words rank the wrong topic first; plain `okf find words` reads none of this syntax.",
+        "- When `okf find` matches no concept it searches `log.md` too and says so. When a query word is in no concept, a line under the hits names it (`No concept contains: \"x\"`): try another word for it. `okf log tail` and `okf log grep <regex>` read the log without opening it.",
+        "- okf output is already bounded, and a long one comes in parts (`--part N`). Do not pipe it to `head` or `tail`.",
+    ] {
+        assert!(guide.contains(want), "guide lacks {want:?}");
+    }
+    let help = String::from_utf8_lossy(&run_okf(&["show", "--help"]).stdout).into_owned();
+    assert!(help.contains("path:A-B") && help.contains("another bundle"), "{help}");
+    // The pointer block stays short: the text before the index is under 1 KB plus the bundle path.
+    let fixed = hook.split("--- ").next().unwrap().len() - d.path.join("proj/.okf").display().to_string().len();
+    assert!(fixed < 1000, "{fixed} bytes");
+}
+
+/// A symlink inside a bundle that leads out of it is not bundle text: find, show, wake and the
+/// session-start hook do not read through it. A symlink that stays inside the bundle still works.
+#[test]
+fn symlinks_that_leave_the_bundle_are_not_read() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+    let d = tempdir::Dir::new();
+    let concept = |title: &str, body: &str| format!("---\ntype: Concept\ntitle: {title}\ndescription: {title}\n---\n\n# Notes\n\n{body}\n");
+    let b = d.path.join("proj/.okf");
+    std::fs::create_dir_all(b.join("a")).unwrap();
+    std::fs::create_dir_all(b.join("real")).unwrap();
+    std::fs::create_dir_all(d.path.join("outside/dir")).unwrap();
+    std::fs::write(b.join("index.md"), "---\nokf_version: \"0.2\"\n---\n\n# Index\n\n* [Own](a/own.md) - own\n").unwrap();
+    std::fs::write(b.join("a/own.md"), concept("Own otter", "own otter notes")).unwrap();
+    std::fs::write(b.join("real/target.md"), concept("Inner heron", "inner heron notes")).unwrap();
+    std::fs::write(d.path.join("outside/secret.md"), concept("Secret zebrafish", "secret zebrafish plan")).unwrap();
+    std::fs::write(d.path.join("outside/dir/deep.md"), concept("Deep narwhal", "deep narwhal plan")).unwrap();
+    std::fs::write(d.path.join("outside/log.md"), "# Update Log\n\n## 2026-01-01\n* **Update**: [x](/a/own.md) - quokka entry.\n").unwrap();
+    symlink(d.path.join("outside/secret.md"), b.join("a/leak.md")).unwrap();
+    symlink(d.path.join("outside/dir"), b.join("linkdir")).unwrap();
+    symlink(b.join("real/target.md"), b.join("a/inner.md")).unwrap();
+    symlink(b.join("real"), b.join("alias")).unwrap();
+    let run = |args: &[&str], cache: &str| {
+        Command::new(env!("CARGO_BIN_EXE_okf"))
+            .env_remove("OKF_CACHE_DIR")
+            .env("OKF_CACHE", cache)
+            .arg("--bundle")
+            .arg(&b)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for cache in ["on", "off"] {
+        let text = |args: &[&str]| {
+            let o = run(args, cache);
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        };
+        let out = text(&["find", "zebrafish", "plan"]);
+        assert!(!out.contains("leak.md"), "cache {cache}: file symlink read: {out}");
+        let out = text(&["find", "narwhal", "plan"]);
+        assert!(!out.contains("deep.md"), "cache {cache}: folder symlink read: {out}");
+        let out = text(&["find", "--all", "zebrafish", "narwhal"]);
+        assert!(!out.contains("leak.md") && !out.contains("deep.md"), "cache {cache}: --all read a symlink: {out}");
+        // Symlinks that stay inside the bundle are still searched.
+        let out = text(&["find", "heron"]);
+        assert!(out.contains("a/inner.md") && out.contains("alias/target.md") && out.contains("real/target.md"), "cache {cache}: {out}");
+        let out = text(&["find", "otter"]);
+        assert!(out.contains("a/own.md"), "cache {cache}: {out}");
+        let o = run(&["show", "a/leak.md"], cache);
+        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!o.status.success() && all.contains("a symlink leads outside the bundle") && !all.contains("zebrafish"), "{all}");
+        let o = run(&["show", "linkdir/deep.md"], cache);
+        assert!(!o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("narwhal"));
+        let o = run(&["show", "a/inner.md"], cache);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("heron"));
+        let out = text(&["wake"]);
+        assert!(!out.contains("leak.md") && !out.contains("deep.md") && out.contains("own.md"), "cache {cache}: {out}");
+    }
+    // log.md and index.md that lead out of the bundle are not read either.
+    symlink(d.path.join("outside/log.md"), b.join("log.md")).unwrap();
+    let o = run(&["find", "quokka"], "on");
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("quokka entry"), "{}", String::from_utf8_lossy(&o.stdout));
+    std::fs::remove_file(b.join("index.md")).unwrap();
+    std::fs::write(d.path.join("outside/index.md"), "---\nokf_version: \"0.2\"\n---\n\n# Capybara index\n").unwrap();
+    symlink(d.path.join("outside/index.md"), b.join("index.md")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_okf"))
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .args(["hook", "session-start", "--no-step-aside"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = format!("{{\"cwd\":\"{}\"}}", d.path.join("proj").display());
+    child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    let hook = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned();
+    assert!(hook.contains("<okf_docs>") && !hook.contains("Capybara"), "{hook}");
+}
+
+#[test]
+fn show_prints_a_short_file_whole_and_a_long_file_as_an_outline() {
+    let d = bundle();
+    let whole = std::fs::read_to_string(d.path.join("runbooks/deploy.md")).unwrap();
+    let out = okf(&d, &["show", "runbooks/deploy.md"]);
+    let (head, body) = out.split_once('\n').unwrap();
+    assert!(head.starts_with("── runbooks/deploy.md: Deploy runbook (") && head.contains("whole file"), "{out}");
+    assert_eq!(body, whole, "{out}");
+    // Over 100 lines: the outline, as before.
+    let mut long = String::from("---\ntype: Concept\ntitle: Long\ndescription: A long one.\n---\n\n# First\n\n");
+    for i in 0..120 {
+        long.push_str(&format!("line {i}\n"));
+    }
+    long.push_str("\n# Second\n\nEnd.\n");
+    d.write("design/long.md", &long);
+    let out = okf(&d, &["show", "design/long.md"]);
+    assert!(out.contains("#first") && out.contains("#second") && out.contains("Read one: okf show design/long.md#<section>"), "{out}");
+    assert!(!out.contains("line 50") && !out.contains("whole file"), "{out}");
+    // Few lines but many characters: also the outline.
+    d.write("design/wide.md", &format!("---\ntype: Concept\ntitle: Wide\ndescription: w\n---\n\n# Only\n\n{}\n", "word ".repeat(1500)));
+    let out = okf(&d, &["show", "design/wide.md"]);
+    assert!(out.contains("#only") && !out.contains("whole file"), "{out}");
+}
+
+#[test]
+fn show_takes_several_targets() {
+    let d = bundle();
+    let out = okf(&d, &["show", "runbooks/deploy.md#notes", "auth/task-lifecycle.md#states", "runbooks/deploy.md:8-8"]);
+    let heads: Vec<&str> = out.lines().filter(|l| l.starts_with("── ")).collect();
+    assert_eq!(heads.len(), 3, "{out}");
+    assert!(heads[0].starts_with("── runbooks/deploy.md#notes ") && heads[1].starts_with("── auth/task-lifecycle.md#states ") && heads[2].starts_with("── runbooks/deploy.md (lines 8-8 "), "{out}");
+    assert!(out.contains("See [auth]") && out.contains("queued, running, done.") && out.contains("# Steps"), "{out}");
+    // One target prints the same bytes as before, with or without company.
+    assert!(out.starts_with(&okf(&d, &["show", "runbooks/deploy.md#notes"])), "{out}");
+    // --all: a header per file when there are several, the raw file when there is one.
+    let out = okf(&d, &["show", "--all", "runbooks/deploy.md", "auth/task-lifecycle.md"]);
+    assert_eq!(out.lines().filter(|l| l.starts_with("── ")).count(), 2, "{out}");
+    assert!(out.contains("Redeploy the previous build id.") && out.contains("queued, running, done."), "{out}");
+    assert!(okf(&d, &["show", "--all", "runbooks/deploy.md"]).starts_with("---\n"));
+    // A bad target does not stop the others: its place says why, and the exit code is 1.
+    let o = Command::new(env!("CARGO_BIN_EXE_okf")).arg("--bundle").arg(&d.path)
+        .args(["show", "runbooks/deploy.md#notes", "nope.md", "runbooks/deploy.md#zzz", "auth/task-lifecycle.md#states"]).output().unwrap();
+    let (s, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(1), "{s}{err}");
+    assert!(s.contains("See [auth]") && s.contains("queued, running, done."), "{s}");
+    assert!(s.contains("── nope.md: not shown ──") && s.contains("── runbooks/deploy.md#zzz: not shown ──") && s.contains("no section #zzz"), "{s}");
+    let at = |needle: &str| s.find(needle).unwrap();
+    assert!(at("See [auth]") < at("nope.md: not shown") && at("nope.md: not shown") < at("#zzz: not shown") && at("#zzz: not shown") < at("queued, running"), "{s}");
+    assert!(err.contains("2 of 4 targets were not shown"), "{err}");
+    // No target at all is a usage error.
+    let o = Command::new(env!("CARGO_BIN_EXE_okf")).arg("--bundle").arg(&d.path).arg("show").output().unwrap();
+    assert!(!o.status.success());
+}
+
+#[test]
+fn find_names_the_query_words_no_concept_holds() {
+    let d = bundle();
+    for cache in ["on", "off"] {
+        let env = [("OKF_CACHE", cache)];
+        let out = okf_env(&d, &["find", "deploy", "zyzzyva", "rollback", "Qwfp-xx"], &env);
+        let note = out.lines().find(|l| l.starts_with("No concept contains")).unwrap_or_else(|| panic!("{cache}: {out}"));
+        assert_eq!(note, "No concept contains: \"zyzzyva\", \"Qwfp-xx\". The ranking used the other words.", "{cache}");
+        assert!(out.lines().last().unwrap().starts_with("Read the best: okf show runbooks/deploy.md"), "{cache}: {out}");
+        // Every word is in the bundle (a compound through its parts, a stopword not at all): no line.
+        for q in [&["find", "deploy", "rollback"][..], &["find", "task-lifecycle"], &["find", "the", "deploy"], &["find", "deploy|rollback"]] {
+            assert!(!okf_env(&d, q, &env).contains("No concept contains"), "{cache} {q:?}");
+        }
+        // --json is unchanged: an array of hits.
+        assert!(okf_env(&d, &["find", "--json", "deploy", "zyzzyva"], &env).starts_with("[{"), "{cache}");
+    }
+}
+
+#[test]
+fn find_context_keeps_a_section_that_matches_query_and_context() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n");
+    for i in 0..18 {
+        d.write(&format!("filler-{i:02}.md"), &format!("---\ntype: Concept\ntitle: Filler {i}\ndescription: f\n---\n\n# Notes\n\ncache cache cache notes {i}.\n"));
+    }
+    d.write("target-both.md", "---\ntype: Concept\ntitle: Both\ndescription: b\n---\n\n# Notes\n\nthe cache eviction rule.\n");
+    d.write("zero-anchor.md", "---\ntype: Concept\ntitle: Zero\ndescription: z\n---\n\n# Notes\n\nonly eviction here.\n");
+    for cache in ["on", "off"] {
+        let env = [("OKF_CACHE", cache)];
+        let plain = okf_env(&d, &["find", "-n", "8", "cache"], &env);
+        assert!(!plain.contains("target-both.md"), "{cache}: the fixture must rank the target below the top 16 for the query alone\n{plain}");
+        let out = okf_env(&d, &["find", "-n", "8", "--context", "eviction", "cache"], &env);
+        assert!(out.contains("target-both.md#notes"), "{cache}: {out}");
+        // The query still leads: a filler that holds only the query word stays first.
+        assert!(out.starts_with("filler-"), "{cache}: {out}");
+        // No context, or an empty one: the plain ranking, byte for byte.
+        assert_eq!(okf_env(&d, &["find", "-n", "8", "--context", " ", "cache"], &env), plain, "{cache}");
+    }
+}
+
+fn query_bundle() -> tempdir::Dir {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n");
+    let doc = |title: &str, body: &str| format!("---\ntype: Concept\ntitle: {title}\ndescription: d\n---\n\n# Notes\n\n{body}\n");
+    d.write("oauth-pkce.md", &doc("One", "oauth with pkce and token rotation for clients."));
+    d.write("oauth-jwt.md", &doc("Two", "oauth oauth oauth with jwt. rotation of the token happens."));
+    d.write("pkce-only.md", &doc("Three", "pkce pkce verifier."));
+    d.write("task-joined.md", &doc("Four", "the task-lifecycle for oauth."));
+    d.write("task-words.md", &doc("Five", "the lifecycle of a task in oauth."));
+    d.write("task-alone.md", &doc("Six", "one task for oauth."));
+    d
+}
+
+/// The files of the hit lines, in order.
+fn hit_files(out: &str) -> Vec<String> {
+    out.lines().filter(|l| l.contains(".md#") && !l.starts_with(' ') && !l.starts_with("Read the best")).map(|l| l.split('#').next().unwrap().to_string()).collect()
+}
+
+#[test]
+fn find_query_weights_and_filters() {
+    let d = query_bundle();
+    for cache in ["on", "off"] {
+        let env = [("OKF_CACHE", cache)];
+        let q = |expr: &str| okf_env(&d, &["find", "-n", "8", "--query", expr], &env);
+        // No syntax: the plain ranking, byte for byte.
+        assert_eq!(q("oauth pkce"), okf_env(&d, &["find", "-n", "8", "oauth", "pkce"], &env), "{cache}");
+        // A weight moves the word it marks to the front.
+        let pos = |expr: &str, f: &str| hit_files(&q(expr)).iter().position(|x| x == f).unwrap_or_else(|| panic!("{cache} {expr}: no {f}"));
+        assert!(pos("pkce^10 oauth", "pkce-only.md") < pos("pkce^10 oauth", "oauth-jwt.md"), "{cache}");
+        assert!(pos("pkce oauth^10", "oauth-jwt.md") < pos("pkce oauth^10", "pkce-only.md"), "{cache}");
+        assert_ne!(q("pkce^10 oauth"), q("pkce oauth"), "{cache}");
+        assert_eq!(q("pkce^ oauth"), q("pkce^2.5 oauth"), "{cache}: a bare ^ is 2.5");
+        // +word: every hit holds it.
+        let mut must = hit_files(&q("oauth +pkce"));
+        must.sort();
+        assert_eq!(must, ["oauth-pkce.md", "pkce-only.md"], "{cache}");
+        // -word: no hit holds it.
+        let not = hit_files(&q("oauth -jwt"));
+        assert!(not.len() == 4 && !not.contains(&"oauth-jwt.md".to_string()), "{cache}: {not:?}");
+        // A phrase is literal: the same words in another order do not pass.
+        assert_eq!(hit_files(&q("oauth \"token rotation\"")), ["oauth-pkce.md"], "{cache}");
+        let no_phrase = hit_files(&q("oauth rotation -\"token rotation\""));
+        assert!(no_phrase.contains(&"oauth-jwt.md".to_string()) && !no_phrase.contains(&"oauth-pkce.md".to_string()), "{cache}: {no_phrase:?}");
+        // A compound passes as its joined form or as all of its parts, not as one part.
+        let mut comp = hit_files(&q("oauth +task-lifecycle"));
+        comp.sort();
+        assert_eq!(comp, ["task-joined.md", "task-words.md"], "{cache}");
+        let no_comp = hit_files(&q("oauth -task-lifecycle"));
+        assert!(no_comp.contains(&"task-alone.md".to_string()) && !no_comp.iter().any(|f| f == "task-joined.md" || f == "task-words.md"), "{cache}: {no_comp:?}");
+        // Filters combine, and a query that starts with - is read as a query.
+        assert_eq!(hit_files(&q("-jwt oauth +rotation")), ["oauth-pkce.md"], "{cache}");
+        // No hit passes: the filters are named.
+        let none = q("oauth +pkce +jwt");
+        assert!(none.starts_with("No match for \"oauth pkce jwt\""), "{cache}: {none}");
+        assert!(none.contains("A hit must pass each filter: +pkce +jwt. Remove one to get more hits."), "{cache}: {none}");
+        // --json keeps its shape.
+        assert!(okf_env(&d, &["find", "--json", "--query", "oauth +pkce"], &env).starts_with("[{"), "{cache}");
+    }
+}
+
+#[test]
+fn find_query_rejects_bad_syntax() {
+    let d = query_bundle();
+    let fail = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_okf")).arg("--bundle").arg(&d.path).args(args).output().unwrap();
+        assert!(!o.status.success(), "{args:?} must fail");
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    for (expr, want) in [
+        ("oauth^x", "bad weight \"^x\" on oauth"),
+        ("oauth^0", "a weight is above 0 and at most 100"),
+        ("oauth^101", "a weight is above 0 and at most 100"),
+        ("oauth \"token rotation", "has no closing quote"),
+        ("oauth \"\"", "an empty phrase"),
+        ("oauth \"a b\"c", "unexpected \"c\" after \"a b\""),
+        ("-oauth", "no word to rank by"),
+        ("oauth +the", "+the has no searchable word"),
+        ("oauth -jwt^2", "has no effect"),
+    ] {
+        let err = fail(&["find", "--query", expr]);
+        assert!(err.contains("bad --query") && err.contains(want), "{expr:?}: {err}");
+    }
+    // --query replaces the words and has no context.
+    assert!(fail(&["find", "--query", "oauth", "pkce"]).contains("cannot be used with"));
+    assert!(fail(&["find", "--query", "oauth", "--context", "pkce"]).contains("cannot be used with"));
+}
+
+fn changed_bundle() -> tempdir::Dir {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n");
+    d.write("design/ranking.md", "---\ntype: Design\ntitle: Ranking\ndescription: d\n---\n\n# Score\n\nbm25 here.\n\n# Graph\n\npagerank here.\n");
+    d.write("old.md", "---\ntype: Concept\ntitle: Old\ndescription: d\n---\n\n# Notes\n\nold.\n");
+    d
+}
+
+#[test]
+fn changed_reports_files_sections_and_log_entries() {
+    let d = changed_bundle();
+    // The first run starts the journal: nothing is known before it, and it says so.
+    let first = okf(&d, &["changed", "--since", "1h"]);
+    assert!(first.starts_with("No change since "), "{first}");
+    assert!(first.contains("the journal starts"), "{first}");
+    d.write("design/ranking.md", "---\ntype: Design\ntitle: Ranking\ndescription: d\n---\n\n# Score\n\nbm25 here.\nmore.\n\n# Query syntax\n\nnew text.\n");
+    d.write("fresh.md", "---\ntype: Concept\ntitle: Fresh\ndescription: d\n---\n\n# Notes\n\nfresh.\n");
+    std::fs::remove_file(d.path.join("old.md")).unwrap();
+    okf(&d, &["log", "add", "--type", "Addition", "query syntax section"]);
+    let out = okf(&d, &["changed", "--since", "1h"]);
+    assert!(out.lines().next().unwrap().ends_with(": 1 of 1 bundle, 3 files, 3 sections, 1 log entry."), "{out}");
+    for want in ["  ~ design/ranking.md  Ranking  [", "      ~ #score  Score  (4 -> 5 lines)", "      + #query-syntax  Query syntax  (3 lines)", "      - #graph  Graph  (was 3 lines)", "  + fresh.md  Fresh  [added ", "  - old.md  Old  [removed ", "**Addition**: query syntax section", "Read one: okf show design/ranking.md#score"] {
+        assert!(out.contains(want), "lacks {want:?}:\n{out}");
+    }
+    // log.md is never a changed file: its entries are the Log block.
+    assert!(!out.contains("log.md  "), "{out}");
+    // A second run records nothing new.
+    assert_eq!(okf(&d, &["changed", "--since", "1h"]), out);
+    // A window that ends before the journal started holds nothing.
+    assert!(okf(&d, &["changed", "--since", "2020-01-01", "--until", "2020-01-02"]).starts_with("No change from 2020-01-01 00:00 to 2020-01-02 23:59"));
+    // --json: the same data.
+    let v: serde_json::Value = serde_json::from_str(&okf(&d, &["changed", "--since", "1h", "--json"])).unwrap();
+    let files = v["bundles"][0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{v}");
+    let ranking = files.iter().find(|f| f["path"] == "design/ranking.md").unwrap();
+    assert_eq!(ranking["kind"], "changed");
+    assert_eq!(ranking["sections"].as_array().unwrap().len(), 3);
+    assert_eq!(v["bundles"][0]["log"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn changed_merges_events_and_reads_frontmatter_changes() {
+    let d = changed_bundle();
+    okf(&d, &["changed"]);
+    // Made and deleted inside the window: not listed.
+    d.write("temp.md", "---\ntitle: Temp\n---\n\n# A\n\nx\n");
+    okf(&d, &["changed"]);
+    std::fs::remove_file(d.path.join("temp.md")).unwrap();
+    // Added, then changed: still one added file.
+    d.write("fresh.md", "---\ntitle: Fresh\n---\n\n# Notes\n\none.\n");
+    okf(&d, &["changed"]);
+    d.write("fresh.md", "---\ntitle: Fresh\n---\n\n# Notes\n\none.\ntwo.\n");
+    // Only the frontmatter of a file changed.
+    d.write("old.md", "---\ntype: Concept\ntitle: Older\ndescription: d\n---\n\n# Notes\n\nold.\n");
+    let out = okf(&d, &["changed", "--since", "1h"]);
+    assert!(!out.contains("temp.md"), "{out}");
+    assert!(out.contains("  + fresh.md  Fresh  [added ") && out.contains(", 8 lines]"), "{out}");
+    assert!(out.contains("  ~ old.md  Older  [") && out.contains("frontmatter only]"), "{out}");
+    assert!(out.lines().next().unwrap().contains("2 files, 0 sections"), "{out}");
+}
+
+#[test]
+fn changed_journal_is_written_by_find_and_once_by_parallel_runs() {
+    let d = changed_bundle();
+    okf(&d, &["find", "bm25"]);
+    let journal = d.path.join(".okfcache/changes.jsonl");
+    let lines = || std::fs::read_to_string(&journal).unwrap().lines().count();
+    assert_eq!(lines(), 1, "the first search starts the journal");
+    // A search that finds changed files records them; okf changed need not run first.
+    d.write("old.md", "---\ntype: Concept\ntitle: Old\ndescription: d\n---\n\n# Notes\n\nold and new.\n");
+    okf(&d, &["find", "bm25"]);
+    assert_eq!(lines(), 2);
+    // Many processes at once after one edit: one event.
+    d.write("old.md", "---\ntype: Concept\ntitle: Old\ndescription: d\n---\n\n# Notes\n\nold and newer.\n");
+    let kids: Vec<_> = (0..8).map(|_| Command::new(env!("CARGO_BIN_EXE_okf")).env_remove("OKF_CACHE_DIR").arg("--bundle").arg(&d.path).args(["changed", "--since", "1h"]).output()).collect();
+    assert!(kids.into_iter().all(|k| k.unwrap().status.success()));
+    okf(&d, &["changed", "--since", "1h"]);
+    assert_eq!(lines(), 3, "{}", std::fs::read_to_string(&journal).unwrap());
+}
+
+#[test]
+fn changed_covers_the_bundles_below_the_cwd_and_rejects_bad_times() {
+    let d = tempdir::Dir::new();
+    for b in ["a", "b"] {
+        d.write(&format!("{b}/.okf/index.md"), "---\nokf_version: \"0.2\"\n---\n\n# Index\n");
+        d.write(&format!("{b}/.okf/note.md"), "---\ntitle: Note\n---\n\n# Notes\n\nx\n");
+    }
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_okf")).env_remove("OKF_CACHE_DIR").env("HOME", &d.path).env_remove("XDG_CONFIG_HOME").current_dir(&d.path).args(args).output().unwrap();
+    let first = String::from_utf8(run(&["changed", "--since", "1h"]).stdout).unwrap();
+    assert!(first.starts_with("No change since ") && first.contains("in 2 bundles."), "{first}");
+    d.write("b/.okf/note.md", "---\ntitle: Note\n---\n\n# Notes\n\nx\ny\n");
+    let out = String::from_utf8(run(&["changed", "--since", "1h"]).stdout).unwrap();
+    assert!(out.lines().next().unwrap().contains("1 of 2 bundles, 1 file, 1 section"), "{out}");
+    assert!(out.contains("[b] (scan)") && out.contains("      ~ #notes  Notes  (3 -> 4 lines)"), "{out}");
+    assert!(out.contains("No change: [a] (scan)"), "{out}");
+    assert!(out.contains("Read one: okf --bundle ") && out.contains("show note.md#notes"), "{out}");
+    for (args, want) in [(&["changed", "--since", "5x"][..], "unknown unit \"x\""), (&["changed", "--since", "soon"], "cannot read the time"), (&["changed", "--since", "1h", "--until", "3h"], "is after --until")] {
+        let o = run(args);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(want), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+#[test]
+fn changed_reads_git_for_the_time_before_the_journal() {
+    let d = tempdir::Dir::new();
+    let git = |args: &[&str], date: &str| {
+        let o = Command::new("git").args(args).current_dir(&d.path).env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).output().unwrap();
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+    d.write("index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n");
+    d.write("design/ranking.md", "---\ntype: Design\ntitle: Ranking\ndescription: d\n---\n\n# Score\n\nbm25 here.\n\n# Graph\n\npagerank here.\n");
+    d.write("old.md", "---\ntitle: Old\n---\n\n# Notes\n\nold.\n");
+    git(&["init", "-q"], "");
+    git(&["config", "user.email", "t@t.local"], "");
+    git(&["config", "user.name", "Test"], "");
+    git(&["add", "."], "");
+    git(&["commit", "-q", "-m", "one"], "2025-06-01T12:00:00+0000");
+    d.write("design/ranking.md", "---\ntype: Design\ntitle: Ranking\ndescription: d\n---\n\n# Score\n\nbm25 here.\nmore.\n\n# Query syntax\n\nnew text.\n");
+    d.write("fresh.md", "---\ntitle: Fresh\n---\n\n# Notes\n\nfresh.\n");
+    std::fs::remove_file(d.path.join("old.md")).unwrap();
+    git(&["add", "-A"], "");
+    git(&["commit", "-q", "-m", "two"], "2025-06-10T12:00:00+0000");
+    // Not committed: a new file and an edit, both with a file time of now.
+    d.write("note.md", "---\ntitle: Note\n---\n\n# Notes\n\nx\n");
+    d.write("fresh.md", "---\ntitle: Fresh\n---\n\n# Notes\n\nfresh.\nedited.\n");
+
+    // The journal starts now; the window starts before it, so git fills the gap.
+    let out = okf(&d, &["changed", "--since", "2025-06-05"]);
+    for want in ["  ~ design/ranking.md  Ranking  [06-10 ", "      ~ #score  Score  (4 -> 5 lines)", "      + #query-syntax  Query syntax  (3 lines)", "      - #graph  Graph  (was 3 lines)", "  - old.md  Old  [removed 06-10 ", "  + fresh.md  Fresh  [added ", "  + note.md  Note  [added ", "changes before it come from git (commits, and uncommitted edits by their file time)"] {
+        assert!(out.contains(want), "lacks {want:?}:\n{out}");
+    }
+    assert!(out.lines().next().unwrap().contains("4 files, 3 sections"), "{out}");
+    // A window that ends before today holds the commit, not today's uncommitted edits.
+    let past = okf(&d, &["changed", "--since", "2025-06-05", "--until", "2025-06-20"]);
+    assert!(past.contains("  + fresh.md  Fresh  [added 06-10 ") && !past.contains("note.md"), "{past}");
+    // From before the first commit: every file of that time is added, the removed one is gone.
+    let all = okf(&d, &["changed", "--since", "2025-05-01", "--until", "2025-06-20"]);
+    assert!(all.contains("  + design/ranking.md  Ranking  [added 06-10 ") && !all.contains("old.md"), "{all}");
+    // After the journal began, a new edit comes from the journal and merges with git's.
+    d.write("note.md", "---\ntitle: Note\n---\n\n# Notes\n\nx\ny\n");
+    let later = okf(&d, &["changed", "--since", "2025-06-05"]);
+    assert!(later.contains("  + note.md  Note  [added ") && later.contains(", 8 lines]"), "{later}");
+    assert!(later.lines().next().unwrap().contains("4 files"), "{later}");
+    // A window inside the journal's own time asks git nothing.
+    let now = okf(&d, &["changed", "--since", "now", "--json"]);
+    assert!(now.contains("\"git_backfill\":false"), "{now}");
+}
+
+/// A HOME with the harness folders, and a PATH whose claude and ccp only log their arguments.
+fn install_sandbox(with_ccp: bool) -> (tempdir::Dir, impl Fn(&[&str]) -> std::process::Output) {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempdir::Dir::new();
+    for dir in [".config/opencode", ".omp/agent", ".pi/agent", ".gemini/config", "bin"] {
+        std::fs::create_dir_all(d.path.join(dir)).unwrap();
+    }
+    let mut tools = vec!["claude", "codex"];
+    if with_ccp {
+        tools.push("ccp");
+        std::fs::create_dir_all(d.path.join(".ccp")).unwrap();
+    }
+    for t in tools {
+        let p = d.path.join("bin").join(t);
+        // ccp which answers the profile name and is not logged: it changes nothing.
+        std::fs::write(&p, format!("#!/bin/sh\nif [ \"$1\" = which ]; then echo work; exit 0; fi\necho \"{t} $*\" >> \"$HOME/calls.log\"\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = d.path.clone();
+    let run = move |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_okf")).env("HOME", &home).env("PATH", format!("{}:/usr/bin:/bin", home.join("bin").display())).args(args).output().unwrap()
+    };
+    (d, run)
+}
+
+fn files_under(root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() { stack.push(p) } else { out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned()) }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn install_without_ccp_writes_only_its_own_files_and_uninstall_removes_them() {
+    let (d, run) = install_sandbox(false);
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let before = files_under(&d.path);
+    // No --yes: the plan, and nothing changes.
+    let plan = run(&["install"]);
+    assert!(plan.status.success());
+    let p = text(&plan);
+    assert!(p.contains("claude plugin marketplace add samhvw8/okf") && p.contains("claude plugin install okf@okf") && p.contains("Nothing was changed. Run it: okf install --yes"), "{p}");
+    assert_eq!(files_under(&d.path), before);
+    // --yes: Claude Code through its own command, the others as files of okf's own.
+    let done = run(&["install", "--yes"]);
+    assert!(done.status.success(), "{}{}", text(&done), String::from_utf8_lossy(&done.stderr));
+    // Claude Code and Codex each through their own command: the repo is one plugin for both.
+    assert_eq!(std::fs::read_to_string(d.path.join("calls.log")).unwrap(), "claude plugin marketplace add samhvw8/okf\nclaude plugin install okf@okf\ncodex plugin marketplace add samhvw8/okf\ncodex plugin add okf@okf\n");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill = files_under(&repo.join("skills/okf"));
+    for dir in [".config/opencode/skills/okf", ".omp/agent/skills/okf", ".pi/agent/skills/okf", ".gemini/config/plugins/okf/skills/okf"] {
+        let got: Vec<String> = files_under(&d.path.join(dir)).into_iter().filter(|f| f != ".okf-install").collect();
+        assert_eq!(got, skill, "{dir}: the built-in skill list must equal skills/okf on disk");
+        for f in &skill {
+            assert_eq!(std::fs::read(d.path.join(dir).join(f)).unwrap(), std::fs::read(repo.join("skills/okf").join(f)).unwrap(), "{dir}/{f}");
+        }
+    }
+    for (installed, source) in [(".config/opencode/plugins/okf.ts", "plugins/opencode-okf/okf.ts"), (".omp/agent/extensions/okf-docs.ts", "plugins/omp-okf/okf-docs.ts"), (".pi/agent/extensions/okf-docs.ts", "plugins/pi-okf/okf-docs.ts")] {
+        let got = std::fs::read_to_string(d.path.join(installed)).unwrap();
+        assert!(got.starts_with("// Installed by okf install (") && got.ends_with(&std::fs::read_to_string(repo.join(source)).unwrap()), "{installed}");
+    }
+    assert_eq!(std::fs::read(d.path.join(".gemini/config/plugins/okf/hooks.json")).unwrap(), std::fs::read(repo.join("plugins/agy-okf/hooks.json")).unwrap());
+    // --check passes; a second install writes nothing new.
+    assert!(run(&["install", "--check"]).status.success());
+    let installed = files_under(&d.path);
+    let again = text(&run(&["install", "--yes"]));
+    assert!(!again.contains("written") && !again.contains("updated") && again.matches("same").count() == 7, "{again}");
+    assert_eq!(files_under(&d.path), installed);
+    // A changed file is drift: --check fails, install repairs it.
+    std::fs::write(d.path.join(".omp/agent/skills/okf/SKILL.md"), "edited").unwrap();
+    let chk = run(&["install", "--check"]);
+    assert!(!chk.status.success() && text(&chk).contains("DIFFERS"), "{}", text(&chk));
+    assert!(run(&["install", "--yes"]).status.success() && run(&["install", "--check"]).status.success());
+    // A file okf did not write is left alone, unless --force.
+    let own = d.path.join(".config/opencode/plugins/okf.ts");
+    std::fs::write(&own, "// my own plugin\n").unwrap();
+    let refused = run(&["install", "--yes"]);
+    assert!(!refused.status.success() && text(&refused).contains("NOT OURS"), "{}", text(&refused));
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "// my own plugin\n");
+    assert!(run(&["install", "--yes", "--force"]).status.success());
+    assert!(std::fs::read_to_string(&own).unwrap().starts_with("// Installed by okf install ("));
+    // Uninstall: the same files go, and the home folder is as before (plus the tool log).
+    let un = run(&["uninstall", "--yes"]);
+    assert!(un.status.success(), "{}", text(&un));
+    assert!(std::fs::read_to_string(d.path.join("calls.log")).unwrap().ends_with("claude plugin uninstall okf@okf\ncodex plugin remove okf@okf\n"));
+    let left: Vec<String> = files_under(&d.path).into_iter().filter(|f| f != "calls.log").collect();
+    assert_eq!(left, before);
+    assert!(!run(&["install", "--harness", "vim"]).status.success());
+    // ccp as a harness name, on a machine without ccp: said, not guessed.
+    assert!(text(&run(&["install", "--harness", "ccp"])).contains("skipped       ccp: the ccp command is not on PATH"));
+}
+
+#[test]
+fn install_with_ccp_hands_the_work_to_ccp() {
+    let (d, run) = install_sandbox(true);
+    let o = run(&["install", "--yes", "--no-stop"]);
+    let t = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{t}");
+    // ccp does not port to Codex or pi: Codex gets the plugin, pi gets its two files.
+    assert_eq!(std::fs::read_to_string(d.path.join("calls.log")).unwrap(), "ccp install samhvw8/okf skills/okf hooks/okf --link work\ncodex plugin marketplace add samhvw8/okf\ncodex plugin add okf@okf\n");
+    assert!(d.path.join(".pi/agent/extensions/okf-docs.ts").is_file() && d.path.join(".pi/agent/skills/okf/SKILL.md").is_file());
+    // ccp mirrors the skill and ports hooks to agy: okf writes only the two adapter files.
+    assert!(d.path.join(".config/opencode/plugins/okf.ts").is_file() && d.path.join(".omp/agent/extensions/okf-docs.ts").is_file());
+    assert!(!d.path.join(".config/opencode/skills").exists() && !d.path.join(".gemini/config/plugins").exists(), "{t}");
+    assert!(t.contains("skipped       agy: ccp ports"), "{t}");
+    // With the stop hook, and limited to one harness.
+    let o = run(&["install", "--yes", "--harness", "claude"]);
+    assert!(o.status.success());
+    assert!(std::fs::read_to_string(d.path.join("calls.log")).unwrap().ends_with("ccp install samhvw8/okf skills/okf hooks/okf hooks/okf-stop --link work\n"));
+    let o = run(&["install", "--harness", "ccp"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("ccp install samhvw8/okf skills/okf hooks/okf hooks/okf-stop --link work"));
+    // --no-ccp takes the plugin route.
+    let o = run(&["install", "--no-ccp", "--harness", "claude"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("claude plugin install okf@okf"));
+}
+
+#[test]
+fn every_shipped_hook_command_is_a_real_okf_hook() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let commands = |rel: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo.join(rel)).unwrap()).unwrap();
+        let mut out = Vec::new();
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    for (k, x) in m {
+                        if k == "command" { out.push(x.as_str().unwrap().to_string()) } else { walk(x, out) }
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        walk(&v, &mut out);
+        out.sort();
+        out
+    };
+    let (a, b, all) = (commands("hooks/okf/hooks.json"), commands("hooks/okf-stop/hooks.json"), commands("hooks/hooks.json"));
+    let mut union = [a.clone(), b.clone()].concat();
+    union.sort();
+    assert_eq!(all, union, "hooks/hooks.json (the plugin) must hold the two ccp items' hooks");
+    assert_eq!(all, ["okf hook prompt", "okf hook session-start", "okf hook stop"]);
+    for c in all.iter().chain(commands("plugins/agy-okf/hooks.json").iter()) {
+        let args: Vec<&str> = c.split(' ').collect();
+        assert_eq!(&args[..2], ["okf", "hook"], "{c}");
+        let o = Command::new(env!("CARGO_BIN_EXE_okf")).args(["hook", args[2], "--help"]).output().unwrap();
+        assert!(o.status.success(), "{c} is not an okf hook");
+    }
+    // The adapters call the binary, not a path in someone's dotfiles.
+    for f in ["plugins/opencode-okf/okf.ts", "plugins/omp-okf/okf-docs.ts", "plugins/pi-okf/okf-docs.ts"] {
+        let t = std::fs::read_to_string(repo.join(f)).unwrap();
+        assert!(t.contains("spawnSync(\"okf\", [\"hook\", hook]") && !t.contains(".ccp"), "{f}");
+    }
+}
+
+/// A project folder with a bundle in .okf/, and okf run on that bundle with its own state folder.
+fn stale_project() -> (tempdir::Dir, impl Fn(&[&str]) -> std::process::Output) {
+    let d = tempdir::Dir::new();
+    d.write(".okf/index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n\n* [API](design/api.md) - a\n* [UI](design/ui.md) - u\n");
+    d.write(".okf/design/api.md", "---\ntype: Design\ntitle: API\ndescription: a\nresource: src/api.rs\n---\n\n# API\n\ntext\n");
+    d.write(".okf/design/ui.md", "---\ntype: Design\ntitle: UI\ndescription: u\ncovers: [\"web/**\"]\nsources:\n  - resource: /design/api.md\n  - resource: process:review-2025\n---\n\n# UI\n\ntext\n");
+    d.write(".okf/log.md", "# Update Log\n\n## 2025-06-01\n* **Creation**: first.\n");
+    d.write("src/api.rs", "fn api() {}\n");
+    d.write("src/other.rs", "fn other() {}\n");
+    d.write("web/app.js", "let a = 1;\n");
+    d.write("README.md", "# readme\n");
+    d.write(".gitignore", "build/\n*.tmp\n!keep.tmp\n");
+    d.write("build/out.txt", "built\n");
+    d.write("a.tmp", "x\n");
+    d.write("keep.tmp", "x\n");
+    // A folder with a bundle of its own belongs to that bundle.
+    d.write("sub/.okf/index.md", "# Sub\n");
+    d.write("sub/code.rs", "fn sub() {}\n");
+    let (bundle, state) = (d.path.join(".okf"), d.path.join("state"));
+    std::fs::create_dir_all(&state).unwrap();
+    let run = move |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_okf")).env_remove("OKF_CACHE_DIR").env("TMPDIR", &state).arg("--bundle").arg(&bundle).args(args).output().unwrap();
+    (d, run)
+}
+
+fn set_mtime(p: &std::path::Path, secs_ago: u64) {
+    let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago)).unwrap();
+}
+
+#[test]
+fn stale_without_git_reads_every_file_and_follows_gitignore() {
+    let (d, run) = stale_project();
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    // The whole tree is one hour old: nothing is newer than the bundle.
+    for f in files_under(&d.path) {
+        set_mtime(&d.path.join(f), 3600);
+    }
+    let files = text(&run(&["stale", "--files"]));
+    for want in ["code src/api.rs", "code src/other.rs", "code web/app.js", "code keep.tmp", "code .gitignore", "skip README.md"] {
+        assert!(files.lines().any(|l| l == want), "lacks {want:?}:\n{files}");
+    }
+    for not in ["build/", "a.tmp", "sub/", ".okf/", "state/"] {
+        assert!(!files.lines().any(|l| l.contains(not) && !l.starts_with('#') && l != "code keep.tmp"), "has {not:?}:\n{files}");
+    }
+    let clean = run(&["stale", "--check"]);
+    assert!(clean.status.success() && text(&clean).starts_with("Up to date"), "{}", text(&clean));
+    // Newer code: a named file goes to its concept, the others to the bundle; ignored files,
+    // the nested bundle's code and README.md do not count.
+    for f in ["src/api.rs", "web/app.js", "src/other.rs", "keep.tmp", "build/out.txt", "a.tmp", "sub/code.rs", "README.md"] {
+        set_mtime(&d.path.join(f), 60);
+    }
+    let out = text(&run(&["stale"]));
+    for want in ["1 of 1 bundle(s) have code newer than their knowledge.", "2 concept(s) older than their code, 2 changed file(s) no concept names", "  design/api.md (changed ", "  src/api.rs\n", "  design/ui.md (changed ", "  web/app.js\n", "  src/other.rs\n", "  keep.tmp\n", "okf log --none"] {
+        assert!(out.contains(want), "lacks {want:?}:\n{out}");
+    }
+    for not in ["build/out.txt", "a.tmp\n", "sub/code.rs", "README.md", "is not in the code folder"] {
+        assert!(!out.contains(not), "has {not:?}:\n{out}");
+    }
+    let chk = run(&["stale", "--check"]);
+    assert!(!chk.status.success() && String::from_utf8_lossy(&chk.stderr).contains("1 bundle(s) have code newer than their knowledge"));
+    let v: serde_json::Value = serde_json::from_str(&text(&run(&["stale", "--json"]))).unwrap();
+    assert_eq!(v["stale_bundles"], 1);
+    assert_eq!(v["bundles"][0]["concepts"].as_array().unwrap().len(), 2);
+    assert_eq!(v["bundles"][0]["no_concept"].as_array().unwrap().len(), 2);
+    // Updating one concept clears its file only.
+    set_mtime(&d.path.join(".okf/design/api.md"), 30);
+    let out = text(&run(&["stale"]));
+    assert!(!out.contains("design/api.md (changed") && out.contains("design/ui.md (changed") && !out.contains("src/other.rs"), "{out}");
+    // A resource that is not there is shown and does not fail the check.
+    d.write(".okf/design/ui.md", "---\ntype: Design\ntitle: UI\ndescription: u\ncovers: [\"web/**\"]\nresource: src/gone.rs\n---\n\n# UI\n");
+    let out = run(&["stale", "--check"]);
+    assert!(out.status.success() && text(&out).contains("design/ui.md: resource src/gone.rs is not in the code folder"), "{}", text(&out));
+    // okf log --none: the changes before it do not count.
+    set_mtime(&d.path.join(".okf/design/ui.md"), 10);
+    set_mtime(&d.path.join("src/other.rs"), 0);
+    assert!(!run(&["stale", "--check"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(run(&["log", "--none", "refactor only"]).status.success());
+    assert!(run(&["stale", "--check"]).status.success());
+}
+
+#[test]
+fn stale_with_git_uses_commit_times_and_uncommitted_edits() {
+    let (d, run) = stale_project();
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let git = |args: &[&str], date: &str| {
+        let o = Command::new("git").args(args).current_dir(&d.path).env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).output().unwrap();
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"], "");
+    git(&["config", "user.email", "t@t.local"], "");
+    git(&["config", "user.name", "Test"], "");
+    git(&["add", "."], "");
+    git(&["commit", "-q", "-m", "one"], "2025-06-01T12:00:00+0000");
+    // Every file has a file time of now and a commit time of 2025-06-01: the commit time counts.
+    let clean = run(&["stale", "--check"]);
+    assert!(clean.status.success(), "{}", text(&clean));
+    // git's list: tracked files and untracked ones it does not ignore.
+    d.write("build/more.txt", "x\n");
+    let files = text(&run(&["stale", "--files"]));
+    assert!(files.lines().any(|l| l == "code src/api.rs") && !files.contains("build/") && !files.contains("sub/") && !files.contains("a.tmp"), "{files}");
+    // A commit to the code only: the concept that names it is older.
+    d.write("src/api.rs", "fn api() {}\nfn more() {}\n");
+    git(&["commit", "-q", "-am", "code"], "2025-06-10T12:00:00+0000");
+    let out = text(&run(&["stale"]));
+    assert!(out.contains("1 concept(s) older than their code, 0 changed file(s) no concept names") && out.contains("  design/api.md (changed 2025-06-01 ") && out.contains("    2025-06-10 "), "{out}");
+    assert!(!run(&["stale", "--check"]).status.success());
+    // A commit to the concept: up to date again, whatever the file times are.
+    d.write(".okf/design/api.md", "---\ntype: Design\ntitle: API\ndescription: a\nresource: src/api.rs\n---\n\n# API\n\nmore text\n");
+    git(&["commit", "-q", "-am", "doc"], "2025-06-11T12:00:00+0000");
+    assert!(run(&["stale", "--check"]).status.success());
+    // An edit git has not committed counts by its file time, and so does a new file.
+    d.write("src/other.rs", "fn other() {}\nfn edited() {}\n");
+    d.write("src/new.rs", "fn new() {}\n");
+    let out = text(&run(&["stale"]));
+    assert!(out.contains("0 concept(s) older than their code, 2 changed file(s) no concept names") && out.contains("  src/other.rs\n") && out.contains("  src/new.rs\n"), "{out}");
 }

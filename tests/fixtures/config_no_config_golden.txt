@@ -1,0 +1,38 @@
+== find at work (exit 0)
+[shared] design/queue.md#notes  [2 lines, ~13 tok]  Job queue
+    Job queue: how it works and why. Terms: kafka, queue.
+Read the best: okf --bundle <ROOT>/home/work/app/libs/shared/.okf show design/queue.md#notes   (4 bundles searched)
+-- stderr
+== find at work, 3 levels down (exit 0)
+[x] design/ledger.md#notes  [2 lines, ~14 tok]  Ledger schema
+    Ledger schema: how it works and why. Terms: ledger, schema.
+Read the best: okf --bundle <ROOT>/home/work/app/libs/deep/x/.okf show design/ledger.md#notes   (4 bundles searched)
+-- stderr
+== find at work, no match (exit 0)
+No match for "zebra crossing" across 4 bundles.
+-- stderr
+== find at app (exit 0)
+runbooks/deploy.md#notes  [2 lines, ~15 tok]  Deploy runbook
+    Deploy runbook: how it works and why. Terms: deploy, rollback.
+Read the best: okf show runbooks/deploy.md#notes   (bundle: <ROOT>/home/work/app/.okf)
+-- stderr
+== find at app, child concept (exit 0)
+No match for "kafka queue" in <ROOT>/home/work/app/.okf. Try other words, or: okf wake
+-- stderr
+== find at empty (exit 1)
+-- stderr
+Error: no .okf/ bundle found from <ROOT>/home/empty up to its git root; pass --bundle
+== hook at work, project named (exit 0)
+<okf_context note="OKF workspace matches — treat these as the bundle's answer; okf show --bundle <bundle> <path#section> for the text.">
+- app/libs/shared/.okf/design/queue.md#notes — Job queue: Notes on Job queue.
+</okf_context>
+-- stderr
+== hook at work, not anchored (exit 0)
+-- stderr
+== hook at app (exit 0)
+<okf_context note="OKF bundle matches — treat these as the bundle's answer; okf show <path#section> for the text.">
+- runbooks/deploy.md#notes — Deploy runbook: Notes on Deploy runbook.
+</okf_context>
+-- stderr
+== hook at empty (exit 0)
+-- stderr

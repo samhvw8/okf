@@ -5,6 +5,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod bundle;
 mod cache;
+mod changes;
+mod config;
 mod gate;
 mod graph;
 mod index;
@@ -13,6 +15,7 @@ mod log;
 mod search;
 mod wake;
 mod init;
+mod install;
 mod pyc;
 mod validate;
 mod timeline;
@@ -20,6 +23,7 @@ mod yaml11;
 mod guide;
 mod hook;
 mod spec;
+mod stale;
 
 use anyhow::{Result, bail};
 use bundle::{Bundle, LoadOpts, discover, load, load_with};
@@ -59,6 +63,12 @@ enum Cmd {
     /// Several quoted phrasings ("a b" "c d") are searched in one call and merged.
     Find {
         query: Vec<String>,
+        /// One query string with weights and filters, in place of the words:
+        /// word^3 (counts 3 times; word^ alone is 2.5), +word (a hit must hold it),
+        /// -word (a hit must not hold it), "a b" (a hit must hold the phrase), -"a b".
+        /// Example: --query 'oauth^3 +pkce -jwt "token rotation"'
+        #[arg(long = "query", value_name = "QUERY", allow_hyphen_values = true, conflicts_with_all = ["query", "context"])]
+        expr: Option<String>,
         #[arg(short = 'n', long, default_value_t = 8)]
         limit: usize,
         /// Previous message; used only when the query has <= 3 content terms.
@@ -67,7 +77,7 @@ enum Cmd {
         /// Search across all `.okf/` bundles under this workspace directory.
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Search across all sibling bundles in the enclosing workspace (and ~/.dotfiles).
+        /// Search the bundles of the enclosing workspace (and ~/.dotfiles).
         #[arg(long)]
         all_bundles: bool,
         /// Also search log.md entries.
@@ -79,9 +89,76 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// One section (path#heading), or a file's outline (path), or the whole file (--all).
+    /// Install the okf skill and hooks into the agent harnesses on this machine. With ccp:
+    /// through ccp. Without: Claude Code as a plugin, opencode, omp and agy as files of okf's
+    /// own. Prints the plan; --yes applies it. Never edits a file another program owns.
+    Install {
+        /// Apply the plan. Without it, okf prints what it would do and changes nothing.
+        #[arg(long)]
+        yes: bool,
+        /// Compare the installed files with this okf; exit 1 on a difference. Changes nothing.
+        #[arg(long, conflicts_with = "yes")]
+        check: bool,
+        /// Only these harnesses: claude, ccp, codex, opencode, omp, pi, agy (repeat, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        harness: Vec<String>,
+        /// Do not use ccp even when it is installed.
+        #[arg(long)]
+        no_ccp: bool,
+        /// With ccp: leave out the Stop hook item (for a profile with its own stop gate).
+        #[arg(long)]
+        no_stop: bool,
+        /// Replace a target that exists and was not written by okf install.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove what okf install put in place. Prints the plan; --yes applies it.
+    Uninstall {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_delimiter = ',')]
+        harness: Vec<String>,
+        #[arg(long)]
+        no_ccp: bool,
+        #[arg(long)]
+        no_stop: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// What changed since a time, in every bundle okf find searches here: files added, changed
+    /// and removed, the sections that changed in each, and the log.md entries of the window.
+    /// From okf's own journal, so no git is needed; a bundle in git also gets the time before
+    /// the journal began from its commits and uncommitted edits.
+    Changed {
+        /// Start of the window: 90min, 8h, 2d, 1w, today, yesterday, 2026-11-25 or 2026-11-25T09:30.
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// End of the window, in the same forms (a date means the end of that day). Default: now.
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Code that changed after the knowledge that describes it, in every bundle okf find
+    /// searches here. It reads every file of the folder that holds .okf/ and follows
+    /// .gitignore. A file a concept names (covers: or resource:) is compared with that
+    /// concept; any other file with the newest change of the bundle.
+    Stale {
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 when any bundle is stale (for a git hook or CI).
+        #[arg(long)]
+        check: bool,
+        /// Print the files the check reads (what .gitignore left), and stop.
+        #[arg(long, conflicts_with_all = ["json", "check"])]
+        files: bool,
+    },
+    /// One section (path#heading), a line range (path:A-B), a file (path: the whole text when it is
+    /// short, else its outline), or the whole file (--all). Several targets print one after another.
+    /// The path may be a filesystem path into another bundle (~/other/.okf/runbooks/deploy.md#steps).
     Show {
-        target: String,
+        #[arg(required = true, num_args = 1..)]
+        target: Vec<String>,
         #[arg(long)]
         all: bool,
     },
@@ -141,6 +218,11 @@ enum Cmd {
     /// The operating guide for OKF work. A topic (such as Produce or Validate) prints one part.
     Guide {
         topic: Option<String>,
+    },
+    /// Check okf.config.toml (user and project file) and print the bundles find and the prompt hook search here.
+    Config {
+        #[arg(long)]
+        json: bool,
     },
     /// Evaluation: read {"bundle","query","limit"} JSON lines, write ranked files as JSON lines.
     #[command(hide = true)]
@@ -258,6 +340,315 @@ fn bundle_root(opt: &Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
+/// What `okf show <target>` reads: the bundle, the file inside it, the name to print for it,
+/// and an optional #section or :FROM-TO line range.
+struct ShowTarget {
+    root: PathBuf,
+    path: String,
+    /// The path as follow-up commands must type it: bundle-relative in the default bundle,
+    /// the typed filesystem path when the bundle was inferred from it.
+    disp: String,
+    frag: Option<String>,
+    range: Option<(usize, usize)>,
+}
+
+/// A trailing `:N` or `:N-M` (digits only) split off as a 1-based inclusive line range.
+/// Anything else after the last colon belongs to the path: a file name may hold a colon.
+fn split_line_range<'a>(rest: &'a str, target: &str) -> Result<(&'a str, Option<(usize, usize)>)> {
+    let Some((p, r)) = rest.rsplit_once(':') else {
+        return Ok((rest, None));
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parsed = match r.split_once('-') {
+        Some((a, b)) if digits(a) && digits(b) => a.parse::<usize>().ok().zip(b.parse::<usize>().ok()),
+        None if digits(r) => r.parse::<usize>().ok().map(|n| (n, n)),
+        _ => None,
+    };
+    match parsed {
+        _ if p.is_empty() => Ok((rest, None)),
+        Some((_, 0)) => bail!("bad line range in {target:?}: line numbers start at 1. Write path:FROM-TO, such as okf show {p}:1-40"),
+        Some((a, b)) if a <= b => Ok((p, Some((a, b)))),
+        Some((a, b)) => bail!("bad line range in {target:?}: line {a} is after line {b}. Write path:FROM-TO, such as okf show {p}:{b}-{a}"),
+        None => Ok((rest, None)),
+    }
+}
+
+/// The bundle and the file inside it that a typed path names: (root, path in the bundle, display path).
+fn locate(bundle_opt: &Option<PathBuf>, typed: &str) -> Result<(PathBuf, String, String)> {
+    let default_root = bundle_root(bundle_opt);
+    // A filesystem path through a .okf/ folder names its own bundle. An explicit --bundle wins.
+    if let Some((inferred, rel)) = bundle::split_bundle_path(typed, &std::env::current_dir()?) {
+        let same = |a: &PathBuf, b: &PathBuf| a.canonicalize().ok().is_some_and(|x| b.canonicalize().ok() == Some(x));
+        match &default_root {
+            Ok(dr) if same(dr, &inferred) => return Ok((dr.clone(), rel.clone(), rel)),
+            _ if bundle_opt.is_none() => return Ok((inferred, rel, typed.to_string())),
+            _ => {}
+        }
+    }
+    // An absolute or ~/ path into a bundle root that has no .okf/ in its path (okf.config.toml
+    // can name such a bundle, so find and the prompt hook print paths into it).
+    if bundle_opt.is_none() {
+        if let Some((inferred, rel)) = config::split_bare_bundle_path(typed) {
+            return Ok((inferred, rel, typed.to_string()));
+        }
+    }
+    let path = typed.trim_start_matches('/');
+    let path = path.strip_prefix(".okf/").unwrap_or(path).to_string();
+    Ok((default_root?, path.clone(), path))
+}
+
+fn show_target(bundle_opt: &Option<PathBuf>, target: &str) -> Result<ShowTarget> {
+    let (rest, frag) = match target.split_once('#') {
+        Some((p, f)) => (p, Some(f.to_string())),
+        None => (target, None),
+    };
+    let is_file = |l: &Result<(PathBuf, String, String)>| l.as_ref().is_ok_and(|(root, path, _)| root.join(path).is_file());
+    // The whole text before # is tried as a file first, so a colon in a file name is not
+    // taken for a line range. Only when no such file exists is a trailing :N or :N-M a range.
+    let whole = locate(bundle_opt, rest);
+    let (located, range) = if is_file(&whole) {
+        (whole, None)
+    } else {
+        match split_line_range(rest, target)? {
+            (typed, Some(range)) => {
+                if frag.is_some() {
+                    bail!("{target:?} names both a line range and a #section. Use one: okf show {typed}:FROM-TO, or okf show {typed}#section");
+                }
+                (locate(bundle_opt, typed), Some(range))
+            }
+            (_, None) => {
+                // path:junk where path is a file: a mistyped range, not a missing file.
+                if let Some((p, r)) = rest.rsplit_once(':') {
+                    if !r.contains('/') && is_file(&locate(bundle_opt, p)) {
+                        bail!("bad line range {r:?} in {target:?}. Write path:FROM-TO with 1-based line numbers, such as okf show {p}:10-40");
+                    }
+                }
+                (whole, None)
+            }
+        }
+    };
+    let (root, path, disp) = located?;
+    Ok(ShowTarget { root, path, disp, frag, range })
+}
+
+/// `okf show` with one target or several. With several, each target prints under its own
+/// header, in the order given. A target that cannot be shown does not stop the others: its
+/// place holds a "not shown" line with the reason, and the command fails at the end.
+fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &mut Vec<u8>) -> Result<()> {
+    if let [one] = targets {
+        return show_one(show_target(bundle_opt, one)?, all, false, out);
+    }
+    let mut failed = 0;
+    for t in targets {
+        let mut part: Vec<u8> = Vec::new();
+        match show_target(bundle_opt, t).and_then(|st| show_one(st, all, true, &mut part)) {
+            Ok(()) => out.extend_from_slice(&part),
+            Err(e) => {
+                failed += 1;
+                writeln!(out, "── {t}: not shown ──")?;
+                writeln!(out, "{e:#}")?;
+            }
+        }
+        if out.last().is_some_and(|b| *b != b'\n') {
+            out.push(b'\n');
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} targets were not shown (see the lines marked \"not shown\")", targets.len());
+    }
+    Ok(())
+}
+
+/// A file with no #section and no range prints whole when it is this small; else its outline.
+const SHOW_FILE_MAX_LINES: usize = 100;
+const SHOW_FILE_MAX_CHARS: usize = 6000;
+
+fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<()> {
+    let ShowTarget { root, path, disp, frag, range } = t;
+    let text = bundle::read_file(&root, &path)?;
+    let d = bundle::parse_doc(path.clone(), &text);
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some((a, b)) = range {
+        let n = lines.len();
+        let from = a.max(1);
+        if from > n {
+            bail!("line {from} is past the end of {disp}, which has {n} lines");
+        }
+        let to = b.min(n);
+        let body = &lines[from - 1..to];
+        let chars: usize = body.iter().map(|l| l.len() + 1).sum();
+        writeln!(out, "── {disp} (lines {from}-{to} of {n}, ~{} tok) ──", chars / 4)?;
+        for l in body {
+            writeln!(out, "{l}")?;
+        }
+    } else if let Some(f) = frag {
+        let f = bundle::slugify(&f);
+        let Some(si) = d.sections.iter().position(|s| s.slug == f).or_else(|| d.sections.iter().position(|s| s.slug.starts_with(&f))) else {
+            bail!("no section #{f} in {disp}. Its sections: okf show {disp}");
+        };
+        let s = &d.sections[si];
+        // A section ends where the next heading of the same or higher level starts,
+        // so its subsections come with it.
+        let level = s.headings.len();
+        let mut end = lines.len();
+        let mut subs: Vec<&bundle::Section> = Vec::new();
+        for o in &d.sections[si + 1..] {
+            if !o.headings.is_empty() && o.headings.len() <= level {
+                end = o.start - 1;
+                break;
+            }
+            subs.push(o);
+        }
+        let from = s.start.saturating_sub(1).max(1);
+        let body = &lines[from - 1..end.min(lines.len())];
+        let chars: usize = body.iter().map(|l| l.len() + 1).sum();
+        writeln!(out, "── {disp}#{} (lines {from}-{end} of {}, ~{} tok) ──", s.slug, lines.len(), chars / 4)?;
+        if all || (body.len() <= SHOW_MAX_LINES && chars <= SHOW_MAX_CHARS) {
+            for l in body {
+                writeln!(out, "{l}")?;
+            }
+        } else {
+            // Too big to print whole: the section's own text (capped), then its
+            // subsections as an outline the reader can pick from.
+            let own_end = subs.first().map(|o| o.start - 1).unwrap_or(end).min(lines.len());
+            let own = &lines[from - 1..own_end.max(from - 1)];
+            let mut used = 0;
+            let mut printed = 0;
+            for l in own {
+                if printed >= SHOW_MAX_LINES || used + l.len() > SHOW_MAX_CHARS {
+                    break;
+                }
+                writeln!(out, "{l}")?;
+                used += l.len() + 1;
+                printed += 1;
+            }
+            if printed < own.len() {
+                let next_line = from + printed;
+                let rem_chars: usize = own[printed..].iter().map(|l| l.len() + 1).sum();
+                writeln!(
+                    out,
+                    "… lines {next_line}-{own_end} of {disp}#{} omitted (~{} tok) — okf show {disp}#{} --all returns them",
+                    s.slug,
+                    rem_chars / 4,
+                    s.slug
+                )?;
+            }
+            if !subs.is_empty() {
+                writeln!(out, "Subsections:")?;
+                for o in &subs {
+                    let n = o.end + 1 - o.start;
+                    let c: usize = o.body.len() + o.headings.last().map(|h| h.len()).unwrap_or(0);
+                    let indent = "  ".repeat(o.headings.len().saturating_sub(level));
+                    writeln!(out, "{indent}#{}  [{n} lines, ~{} tok]", o.slug, c / 4)?;
+                }
+            }
+            writeln!(out, "Read one: okf show {disp}#<subsection>   Whole section: okf show {disp}#{} --all", s.slug)?;
+        }
+    } else if all {
+        // One target: the raw file, as before. Several: a header says where each file starts.
+        if multi {
+            writeln!(out, "── {disp} ({} lines, ~{} tok) ──", lines.len(), text.len() / 4)?;
+        }
+        write!(out, "{text}")?;
+    } else if lines.len() <= SHOW_FILE_MAX_LINES && text.len() <= SHOW_FILE_MAX_CHARS {
+        // A short file: its outline would cost a second call for almost every reader.
+        writeln!(out, "── {disp}: {} ({} lines, ~{} tok, whole file) ──", d.meta.title, lines.len(), text.len() / 4)?;
+        write!(out, "{text}")?;
+    } else {
+        writeln!(out, "── {disp}: {} ({} lines, ~{} tok) ──", d.meta.title, lines.len(), text.len() / 4)?;
+        if !d.meta.description.is_empty() {
+            writeln!(out, "{}", d.meta.description)?;
+        }
+        for s in &d.sections {
+            if s.headings.is_empty() {
+                continue;
+            }
+            let indent = "  ".repeat(s.headings.len().saturating_sub(1));
+            let c = s.body.len() + s.headings.last().map(|h| h.len()).unwrap_or(0);
+            writeln!(out, "{indent}#{}  [{} lines, ~{} tok]", s.slug, s.end + 1 - s.start, c / 4)?;
+        }
+        writeln!(out, "Read one: okf show {disp}#<section>   Whole file: okf show {disp} --all")?;
+    }
+    Ok(())
+}
+
+/// The hits of one cached bundle: a parsed `--query`, else the query with its context, else
+/// the phrasings merged.
+fn cached_hits(loaded: &cache::LoadedCache, queries: &[String], context: Option<&str>, spec: Option<&search::QuerySpec>, limit: usize) -> Vec<search::Hit> {
+    match (spec, context) {
+        (Some(s), _) => loaded.search_spec(s, limit, 2),
+        (None, Some(_)) if queries.len() == 1 => loaded.search_with_context(&queries[0], context, limit, 2),
+        _ => loaded.search_many(queries, limit, 2),
+    }
+}
+
+/// `cached_hits` for a bundle indexed in memory.
+fn index_hits(ix: &Index, b: &Bundle, queries: &[String], context: Option<&str>, spec: Option<&search::QuerySpec>, limit: usize) -> Vec<search::Hit> {
+    match (spec, context) {
+        (Some(s), _) => ix.search_spec(b, s, limit, 2),
+        (None, Some(_)) if queries.len() == 1 => ix.search_with_context(b, &queries[0], context, limit, 2),
+        _ => ix.search_many(b, queries, limit, 2),
+    }
+}
+
+/// Under a "No match" line of `okf find --query`: the filters, because one of them may be
+/// what removed every hit. Prints nothing for a query with no filter.
+fn no_match_filters(spec: Option<&search::QuerySpec>, out: &mut Vec<u8>) -> Result<()> {
+    if let Some(s) = spec.filter(|s| !s.filters.is_empty()) {
+        writeln!(out, "A hit must pass each filter: {}. Remove one to get more hits.", s.filters.join(" "))?;
+    }
+    Ok(())
+}
+
+/// `okf find` matched no concept: search log.md as --log does and print its matches under
+/// one line that names where they come from. False when the log has no match either.
+/// Human-readable output only; --json and `okf batch` never call it.
+fn find_log_fallback(
+    root: &std::path::Path,
+    opts: LoadOpts,
+    queries: &[String],
+    spec: Option<&search::QuerySpec>,
+    context: Option<&str>,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    let q = queries.join(" ");
+    let b = load_with(root, opts)?;
+    let mut build_qs = queries.to_vec();
+    if let Some(c) = context {
+        if !c.trim().is_empty() {
+            build_qs.push(c.to_string());
+        }
+    }
+    let ix = Index::build(&b, true, Some(&build_qs));
+    let hits = index_hits(&ix, &b, queries, context, spec, limit);
+    let hits: Vec<search::Hit> = hits.into_iter().filter(|h| b.docs[h.doc].is_log).collect();
+    let Some(top) = hits.first() else {
+        return Ok(false);
+    };
+    writeln!(out, "No match for {q:?} in concepts. From log.md (what --log searches):")?;
+    for h in &hits {
+        writeln!(out, "{}", hit_line(&ix, &b, h, &q))?;
+    }
+    let d = &b.docs[top.doc];
+    let target = match d.sections.get(top.sec) {
+        Some(s) if !s.slug.is_empty() => format!("{}#{}", d.rel, s.slug),
+        _ => d.rel.clone(),
+    };
+    writeln!(out, "Read the best: okf show {target}   (bundle: {})", root.display())?;
+    Ok(true)
+}
+
+/// Under the hits of `okf find`: the query words that no searched concept holds, so the
+/// reader knows the ranking came from the other words. Prints nothing when every word matched.
+fn unmatched_note(words: &[String], out: &mut Vec<u8>) -> Result<()> {
+    if !words.is_empty() {
+        let list: Vec<String> = words.iter().map(|w| format!("{w:?}")).collect();
+        writeln!(out, "No concept contains: {}. The ranking used the other words.", list.join(", "))?;
+    }
+    Ok(())
+}
+
 fn status_suffix(m: &bundle::Meta) -> String {
     if !m.superseded_by.is_empty() {
         format!("  [superseded -> {}]", m.superseded_by)
@@ -316,7 +707,7 @@ fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str) -> String {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let part = cli.part.unwrap_or(1).max(1);
-    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Gate { json: true, .. })
+    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Changed { json: true, .. } | Cmd::Stale { json: true, .. } | Cmd::Stale { files: true, .. } | Cmd::Gate { json: true, .. } | Cmd::Config { json: true })
         || (matches!(cli.cmd, Cmd::Spec { .. }) && cli.part.is_none());
     let mut buf: Vec<u8> = Vec::new();
     let r = run(cli, &mut buf);
@@ -342,21 +733,26 @@ fn main() -> Result<()> {
     r
 }
 
-fn bundle_label(root: &std::path::Path) -> String {
-    root.parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("bundle")
-        .to_string()
+/// A search set from okf.config.toml, for `find_multi_bundle`.
+struct FindScope<'a> {
+    /// Canonical root of the cwd's own bundle, when it is in the set.
+    own: Option<&'a std::path::Path>,
+    context: Option<&'a str>,
 }
 
+/// Search several bundles and merge by size-normalised score. `scope` is None for the
+/// built-in paths (--workspace, --all-bundles, the down-scan), which stay as they were.
+/// With a scope, each bundle is read through its on-disk cache, the own bundle wins a
+/// tie, and its hits print as in a single-bundle search (no label, plain `okf show`).
 fn find_multi_bundle(
     bundles: &[PathBuf],
     queries: &[String],
+    spec: Option<&search::QuerySpec>,
     limit: usize,
     log: bool,
     json: bool,
     all: bool,
+    scope: Option<&FindScope>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use rayon::prelude::*;
@@ -367,6 +763,7 @@ fn find_multi_bundle(
     let opts = LoadOpts { ignore: !all, count_ignored: false };
 
     struct MultiHit {
+        own: bool,
         bundle: PathBuf,
         label: String,
         rel: String,
@@ -378,10 +775,13 @@ fn find_multi_bundle(
         line_text: String,
     }
 
-    let per_bundle: Vec<Vec<MultiHit>> = bundles
+    // Per bundle: its hits, and the query words it holds nowhere (None when it did not load).
+    let per_bundle: Vec<(Vec<MultiHit>, Option<Vec<String>>)> = bundles
         .par_iter()
         .map(|root| {
-            let label = bundle_label(root);
+            let label = config::label(root);
+            let own = scope.is_some_and(|s| s.own == Some(root.as_path()));
+            let prefix = if own { String::new() } else { format!("[{label}] ") };
             let label_low = label.to_lowercase();
             let label_clean = label_low.trim_start_matches('.');
             let label_terms = search::Tokenizer::new().tokens_base(label_clean);
@@ -389,20 +789,61 @@ fn find_multi_bundle(
                 || (!label_terms.is_empty() && label_terms.iter().all(|lt| q_terms.contains(lt)));
             let bundle_mult = if name_match { 2.5 } else { 1.0 };
 
+            if let (Some(sc), true) = (scope, cache::cache_enabled()) {
+                let search = |loaded: &cache::LoadedCache| cached_hits(loaded, queries, sc.context, spec, limit);
+                let Ok(mut loaded) = cache::LoadedCache::open_or_build(root, opts, log) else {
+                    return (Vec::new(), None);
+                };
+                let mut hits = search(&loaded);
+                if !loaded.verify_shown(&hits, &[]) {
+                    let Ok(again) = cache::LoadedCache::open_or_build(root, opts, log) else {
+                        return (Vec::new(), None);
+                    };
+                    loaded = again;
+                    hits = search(&loaded);
+                }
+                let size_norm = (loaded.entry_count() as f32).ln().max(2.0);
+                let mut hydrated: std::collections::HashMap<usize, bundle::Doc> = std::collections::HashMap::new();
+                let unmatched = loaded.unmatched_words(&q);
+                let mh: Vec<MultiHit> = hits
+                    .into_iter()
+                    .map(|h| {
+                        let line_text = format!("{prefix}{}", hit_line_cached(&loaded, &mut hydrated, &h, &q));
+                        let d = &hydrated[&h.doc];
+                        let s = d.sections.get(h.sec);
+                        MultiHit {
+                            own,
+                            bundle: root.clone(),
+                            label: label.clone(),
+                            rel: d.rel.clone(),
+                            slug: s.map(|x| x.slug.clone()).unwrap_or_default(),
+                            title: d.meta.title.clone(),
+                            lines: s.map(|x| [x.start, x.end]),
+                            score: h.score,
+                            norm_score: (h.score / size_norm) * bundle_mult,
+                            line_text,
+                        }
+                    })
+                    .collect();
+                return (mh, Some(unmatched));
+            }
+
             let Ok(b) = load_with(root, opts) else {
-                return Vec::new();
+                return (Vec::new(), None);
             };
             let ix = Index::build(&b, log, Some(queries));
-            let hits = ix.search_many(&b, queries, limit, 2);
+            let hits = index_hits(&ix, &b, queries, None, spec, limit);
             let size_norm = (ix.n_entries() as f32).ln().max(2.0);
-            hits.into_iter()
+            let unmatched = ix.unmatched_words(&q);
+            let mh: Vec<MultiHit> = hits.into_iter()
                 .map(|h| {
                     let d = &b.docs[h.doc];
                     let s = d.sections.get(h.sec);
                     let slug = s.map(|x| x.slug.clone()).unwrap_or_default();
                     let lines = s.map(|x| [x.start, x.end]);
-                    let line_text = format!("[{label}] {}", hit_line(&ix, &b, &h, &q));
+                    let line_text = format!("{prefix}{}", hit_line(&ix, &b, &h, &q));
                     MultiHit {
+                        own,
                         bundle: root.clone(),
                         label: label.clone(),
                         rel: d.rel.clone(),
@@ -414,15 +855,25 @@ fn find_multi_bundle(
                         line_text,
                     }
                 })
-                .collect()
+                .collect();
+            (mh, Some(unmatched))
         })
         .collect();
 
-    let mut all_hits: Vec<MultiHit> = per_bundle.into_iter().flatten().collect();
+    // A word is unmatched when no loaded bundle holds it.
+    let mut unmatched: Option<Vec<String>> = None;
+    for u in per_bundle.iter().filter_map(|(_, u)| u.as_ref()) {
+        unmatched = Some(match unmatched {
+            None => u.clone(),
+            Some(prev) => prev.into_iter().filter(|w| u.contains(w)).collect(),
+        });
+    }
+    let mut all_hits: Vec<MultiHit> = per_bundle.into_iter().flat_map(|(h, _)| h).collect();
     all_hits.sort_by(|a, b| {
         b.norm_score
             .partial_cmp(&a.norm_score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.own.cmp(&a.own))
             .then(a.bundle.cmp(&b.bundle))
             .then(a.rel.cmp(&b.rel))
     });
@@ -459,27 +910,44 @@ fn find_multi_bundle(
         writeln!(out, "{}", serde_json::to_string(&v)?)?;
     } else if shown.is_empty() {
         writeln!(out, "No match for {q:?} across {} bundles.", bundles.len())?;
+        no_match_filters(spec, out)?;
     } else {
         for h in &shown {
             writeln!(out, "{}", h.line_text)?;
         }
+        unmatched_note(&unmatched.unwrap_or_default(), out)?;
         let top = &shown[0];
         let target = if !top.slug.is_empty() {
             format!("{}#{}", top.rel, top.slug)
         } else {
             top.rel.clone()
         };
-        writeln!(
-            out,
-            "Read the best: okf --bundle {} show {target}   ({} bundles searched)",
-            top.bundle.display(),
-            bundles.len()
-        )?;
+        if top.own {
+            writeln!(out, "Read the best: okf show {target}   ({} bundles searched)", bundles.len())?;
+        } else {
+            writeln!(
+                out,
+                "Read the best: okf --bundle {} show {target}   ({} bundles searched)",
+                top.bundle.display(),
+                bundles.len()
+            )?;
+        }
+        if scope.is_some() {
+            // The other bundles in the list: where each one is, so their hits can be read too.
+            let mut named: Vec<&PathBuf> = vec![&top.bundle];
+            for h in shown.iter().filter(|h| !h.own) {
+                if !named.contains(&&h.bundle) {
+                    named.push(&h.bundle);
+                    writeln!(out, "[{}] is okf --bundle {} show <path#section>", h.label, h.bundle.display())?;
+                }
+            }
+        }
     }
     Ok(())
 }
 
 fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
+    bundle::set_symlink_guard(config::symlink_guard());
     match cli.cmd {
         Cmd::Validate { dir, strict, max_warnings, migrate, fix_log_order, fix_timelines, json } => {
             let opts = validate::Opts { strict, max_warnings, migrate, fix_log_order, fix_timelines, json };
@@ -498,6 +966,17 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         Cmd::Spec { section, license } => return spec::run(section.as_deref(), license, out),
         Cmd::Guide { topic } => return guide::run(topic.as_deref(), out),
+        Cmd::Config { json } => {
+            if cli.bundle.is_some() {
+                bail!("okf config takes no --bundle: it reports what okf find and the prompt hook search from the working directory");
+            }
+            let scope = config::resolve(&std::env::current_dir()?);
+            let errors = config::report(&scope, json, out)?;
+            if errors > 0 {
+                bail!("{}: {errors} error{} (listed above)", config::FILE_NAME, if errors == 1 { "" } else { "s" });
+            }
+            return Ok(());
+        }
         Cmd::Log { none, cmd } => {
             let root = bundle_root(&cli.bundle)?;
             if let Some(reason) = none {
@@ -531,54 +1010,62 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             return Ok(());
         }
         Cmd::Keywords { cmd } => return keywords::run(cmd),
-        Cmd::Find { query, limit, context, workspace, all_bundles, log, json, all } => {
+        Cmd::Find { query, expr, limit, context, workspace, all_bundles, log, json, all } => {
+            let spec = match &expr {
+                Some(e) => Some(
+                    search::QuerySpec::parse(&search::Tokenizer::new(), e)
+                        .map_err(|msg| anyhow::anyhow!("bad --query {e:?}: {msg}. See: okf find --help"))?,
+                ),
+                None => None,
+            };
+            let spec = spec.as_ref();
+            let queries: Vec<String> = if let Some(s) = spec {
+                vec![s.text.clone()]
+            } else if query.len() > 1 && query.iter().any(|a| a.trim().contains(' ')) {
+                query.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
+            } else {
+                vec![query.join(" ")]
+            };
             if cli.bundle.is_none() {
                 let cwd = std::env::current_dir()?;
                 let multi_bundles = if let Some(ws) = &workspace {
                     Some(bundle::discover_below(ws, 4))
                 } else if all_bundles {
                     Some(bundle::discover_workspace_bundles(&cwd))
-                } else if discover(&cwd).is_err() {
-                    let below = bundle::discover_below(&cwd, 4);
-                    if !below.is_empty() { Some(below) } else { None }
                 } else {
-                    None
+                    // okf.config.toml decides the search set. A broken file is reported and
+                    // counts as absent; with no config the built-in rule below is unchanged.
+                    let scope = config::resolve(&cwd);
+                    scope.warn();
+                    if scope.has_extra() {
+                        let fs = FindScope { own: scope.own_root(), context: context.as_deref() };
+                        return find_multi_bundle(&scope.roots(), &queries, spec, limit, log, json, all, Some(&fs), out);
+                    }
+                    if scope.configured || scope.own.is_some() {
+                        // The own bundle alone, or no bundle at all: the single-bundle path.
+                        None
+                    } else {
+                        let below = bundle::discover_below(&cwd, config::LEGACY_SCAN_DEPTH);
+                        if !below.is_empty() { Some(below) } else { None }
+                    }
                 };
                 if let Some(bundles) = multi_bundles {
                     if bundles.is_empty() {
                         bail!("no .okf/ bundles found under {}", cwd.display());
                     }
-                    let queries: Vec<String> = if query.len() > 1 && query.iter().any(|a| a.trim().contains(' ')) {
-                        query.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
-                    } else {
-                        vec![query.join(" ")]
-                    };
-                    return find_multi_bundle(&bundles, &queries, limit, log, json, all, out);
+                    return find_multi_bundle(&bundles, &queries, spec, limit, log, json, all, None, out);
                 }
             }
             let root = bundle_root(&cli.bundle)?;
-            let queries: Vec<String> = if query.len() > 1 && query.iter().any(|a| a.trim().contains(' ')) {
-                query.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
-            } else {
-                vec![query.join(" ")]
-            };
             let q = queries.join(" ");
             let opts = LoadOpts { ignore: !all, count_ignored: false };
             if cache::cache_enabled() {
                 let mut loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                let mut hits = if queries.len() == 1 && context.is_some() {
-                    loaded.search_with_context(&queries[0], context.as_deref(), limit, 2)
-                } else {
-                    loaded.search_many(&queries, limit, 2)
-                };
+                let mut hits = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
                 let mut rel = loaded.related(&hits, 3, 3);
                 if !loaded.verify_shown(&hits, &rel) {
                     loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                    hits = if queries.len() == 1 && context.is_some() {
-                        loaded.search_with_context(&queries[0], context.as_deref(), limit, 2)
-                    } else {
-                        loaded.search_many(&queries, limit, 2)
-                    };
+                    hits = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
                     rel = loaded.related(&hits, 3, 3);
                 }
                 if json {
@@ -593,7 +1080,10 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         .collect();
                     writeln!(out, "{}", serde_json::to_string(&v)?)?;
                 } else if hits.is_empty() {
-                    writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                    if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
+                        writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                        no_match_filters(spec, out)?;
+                    }
                 } else {
                     let mut hydrated: std::collections::HashMap<usize, bundle::Doc> = std::collections::HashMap::new();
                     for h in &hits {
@@ -606,6 +1096,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                             writeln!(out, "  {}  {}", loaded.doc_rel(d), dm.meta.title)?;
                         }
                     }
+                    unmatched_note(&loaded.unmatched_words(&q), out)?;
                     let top = &hits[0];
                     let d = &hydrated[&top.doc];
                     let target = match d.sections.get(top.sec) {
@@ -623,11 +1114,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                     }
                 }
                 let ix = Index::build(&b, log, Some(&build_qs));
-                let hits = if queries.len() == 1 && context.is_some() {
-                    ix.search_with_context(&b, &queries[0], context.as_deref(), limit, 2)
-                } else {
-                    ix.search_many(&b, &queries, limit, 2)
-                };
+                let hits = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit);
                 if json {
                     let v: Vec<_> = hits
                         .iter()
@@ -640,7 +1127,10 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         .collect();
                     writeln!(out, "{}", serde_json::to_string(&v)?)?;
                 } else if hits.is_empty() {
-                    writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                    if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
+                        writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                        no_match_filters(spec, out)?;
+                    }
                 } else {
                     for h in &hits {
                         writeln!(out, "{}", hit_line(&ix, &b, h, &q))?;
@@ -653,6 +1143,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                             writeln!(out, "  {}  {}", d.rel, d.meta.title)?;
                         }
                     }
+                    unmatched_note(&ix.unmatched_words(&q), out)?;
                     let top = &hits[0];
                     let d = &b.docs[top.doc];
                     let target = match d.sections.get(top.sec) {
@@ -666,6 +1157,57 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         _ => {}
     }
+    if let Cmd::Show { target, all } = &cli.cmd {
+        return show_many(&cli.bundle, target, *all, out);
+    }
+    match &cli.cmd {
+        Cmd::Install { yes, check, harness, no_ccp, no_stop, force } => {
+            return install::run(&install::Opts { yes: *yes, check: *check, uninstall: false, no_ccp: *no_ccp, no_stop: *no_stop, force: *force, harness: harness.clone() }, out);
+        }
+        Cmd::Uninstall { yes, harness, no_ccp, no_stop, force } => {
+            return install::run(&install::Opts { yes: *yes, check: false, uninstall: true, no_ccp: *no_ccp, no_stop: *no_stop, force: *force, harness: harness.clone() }, out);
+        }
+        _ => {}
+    }
+    if matches!(cli.cmd, Cmd::Changed { .. } | Cmd::Stale { .. }) {
+        // The same set as okf find: --bundle, else the configured set, else the own
+        // bundle, else the bundles below the cwd.
+        let own: Option<PathBuf>;
+        let bundles: Vec<(PathBuf, String, String)> = if cli.bundle.is_some() {
+            let root = bundle_root(&cli.bundle)?;
+            own = Some(root.clone());
+            vec![(root.clone(), config::label(&root), "bundle".to_string())]
+        } else {
+            let cwd = std::env::current_dir()?;
+            let scope = config::resolve(&cwd);
+            scope.warn();
+            own = scope.own_root().map(|p| p.to_path_buf()).or_else(|| scope.own.clone());
+            if scope.configured && !scope.members.is_empty() {
+                scope.members.iter().map(|m| (m.root.clone(), config::label(&m.root), m.reason.as_str().to_string())).collect()
+            } else if let Some(o) = &own {
+                vec![(o.clone(), config::label(o), "own".to_string())]
+            } else {
+                let below = bundle::discover_below(&cwd, config::LEGACY_SCAN_DEPTH);
+                if below.is_empty() {
+                    bail!("no .okf/ bundle here or below {}: pass --bundle <dir>", cwd.display());
+                }
+                below.into_iter().map(|r| { let l = config::label(&r); (r, l, "scan".to_string()) }).collect()
+            }
+        };
+        let Cmd::Changed { since, until, json } = &cli.cmd else {
+            let Cmd::Stale { json, check, files } = cli.cmd else { unreachable!() };
+            if files {
+                return stale::files(&bundles, out);
+            }
+            return stale::run(&bundles, json, check, out);
+        };
+        let since = changes::parse_when(since, false)?;
+        let until = match until {
+            Some(u) => changes::parse_when(u, true)?,
+            None => chrono::Local::now().timestamp(),
+        };
+        return changes::run(&bundles, own.as_deref(), since, until, *json, out);
+    }
     let root = bundle_root(&cli.bundle)?;
     match cli.cmd {
         Cmd::Wake { lines, chars, all } => {
@@ -678,96 +1220,9 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             write!(out, "{}", wake::render(&b, lines, chars))?;
         }
         Cmd::Find { .. } => unreachable!(),
-        Cmd::Show { target, all } => {
-            let (path, frag) = match target.split_once('#') {
-                Some((p, f)) => (p.trim_start_matches('/').to_string(), Some(f.to_string())),
-                None => (target.trim_start_matches('/').to_string(), None),
-            };
-            let path = path.strip_prefix(".okf/").unwrap_or(&path).to_string();
-            let text = bundle::read_file(&root, &path)?;
-            let d = bundle::parse_doc(path.clone(), &text);
-            let lines: Vec<&str> = text.lines().collect();
-            if let Some(f) = frag {
-                let f = bundle::slugify(&f);
-                let Some(si) = d.sections.iter().position(|s| s.slug == f).or_else(|| d.sections.iter().position(|s| s.slug.starts_with(&f))) else {
-                    bail!("no section #{f} in {path}. Its sections: okf show {path}");
-                };
-                let s = &d.sections[si];
-                // A section ends where the next heading of the same or higher level starts,
-                // so its subsections come with it.
-                let level = s.headings.len();
-                let mut end = lines.len();
-                let mut subs: Vec<&bundle::Section> = Vec::new();
-                for o in &d.sections[si + 1..] {
-                    if !o.headings.is_empty() && o.headings.len() <= level {
-                        end = o.start - 1;
-                        break;
-                    }
-                    subs.push(o);
-                }
-                let from = s.start.saturating_sub(1).max(1);
-                let body = &lines[from - 1..end.min(lines.len())];
-                let chars: usize = body.iter().map(|l| l.len() + 1).sum();
-                writeln!(out, "── {path}#{} (lines {from}-{end} of {}, ~{} tok) ──", s.slug, lines.len(), chars / 4)?;
-                if all || (body.len() <= SHOW_MAX_LINES && chars <= SHOW_MAX_CHARS) {
-                    for l in body {
-                        writeln!(out, "{l}")?;
-                    }
-                } else {
-                    // Too big to print whole: the section's own text (capped), then its
-                    // subsections as an outline the reader can pick from.
-                    let own_end = subs.first().map(|o| o.start - 1).unwrap_or(end).min(lines.len());
-                    let own = &lines[from - 1..own_end.max(from - 1)];
-                    let mut used = 0;
-                    let mut printed = 0;
-                    for l in own {
-                        if printed >= SHOW_MAX_LINES || used + l.len() > SHOW_MAX_CHARS {
-                            break;
-                        }
-                        writeln!(out, "{l}")?;
-                        used += l.len() + 1;
-                        printed += 1;
-                    }
-                    if printed < own.len() {
-                        let next_line = from + printed;
-                        let rem_chars: usize = own[printed..].iter().map(|l| l.len() + 1).sum();
-                        writeln!(
-                            out,
-                            "… lines {next_line}-{own_end} of {path}#{} omitted (~{} tok) — okf show {path}#{} --all returns them",
-                            s.slug,
-                            rem_chars / 4,
-                            s.slug
-                        )?;
-                    }
-                    if !subs.is_empty() {
-                        writeln!(out, "Subsections:")?;
-                        for o in &subs {
-                            let n = o.end + 1 - o.start;
-                            let c: usize = o.body.len() + o.headings.last().map(|h| h.len()).unwrap_or(0);
-                            let indent = "  ".repeat(o.headings.len().saturating_sub(level));
-                            writeln!(out, "{indent}#{}  [{n} lines, ~{} tok]", o.slug, c / 4)?;
-                        }
-                    }
-                    writeln!(out, "Read one: okf show {path}#<subsection>   Whole section: okf show {path}#{} --all", s.slug)?;
-                }
-            } else if all {
-                write!(out, "{text}")?;
-            } else {
-                writeln!(out, "── {path}: {} ({} lines, ~{} tok) ──", d.meta.title, lines.len(), text.len() / 4)?;
-                if !d.meta.description.is_empty() {
-                    writeln!(out, "{}", d.meta.description)?;
-                }
-                for s in &d.sections {
-                    if s.headings.is_empty() {
-                        continue;
-                    }
-                    let indent = "  ".repeat(s.headings.len().saturating_sub(1));
-                    let c = s.body.len() + s.headings.last().map(|h| h.len()).unwrap_or(0);
-                    writeln!(out, "{indent}#{}  [{} lines, ~{} tok]", s.slug, s.end + 1 - s.start, c / 4)?;
-                }
-                writeln!(out, "Read one: okf show {path}#<section>   Whole file: okf show {path} --all")?;
-            }
-        }
+        Cmd::Show { .. } => unreachable!(),
+        Cmd::Changed { .. } | Cmd::Stale { .. } => unreachable!(),
+        Cmd::Install { .. } | Cmd::Uninstall { .. } => unreachable!(),
         Cmd::Links { path } => {
             let opts = LoadOpts::default();
             let b = if cache::cache_enabled() {
@@ -799,7 +1254,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         Cmd::Validate { .. } | Cmd::Init { .. } | Cmd::Template { .. } => unreachable!(),
         Cmd::Batch | Cmd::Log { .. } | Cmd::Index { .. } | Cmd::Keywords { .. } => unreachable!(),
-        Cmd::Hook { .. } | Cmd::Spec { .. } | Cmd::Guide { .. } => unreachable!(),
+        Cmd::Hook { .. } | Cmd::Spec { .. } | Cmd::Guide { .. } | Cmd::Config { .. } => unreachable!(),
     }
     Ok(())
 }

@@ -35,8 +35,29 @@ Files are ordered by their best section plus 0.3 × their second-best. Sections 
 `src/graph.rs` builds the link graph when `find` builds its search index: each markdown link to a `.md` file or a folder in the bundle is an edge (absolute, relative and `.okf/`-prefixed links all resolve). `log.md` is not a node. Index files get half the teleport weight of a concept, so a rank comes mostly from links.
 
 - **PageRank prior.** A weighted PageRank (damping 0.85, at most 40 rounds) gives each concept a rank, scaled so the mean concept is 1.0. A file's score is multiplied by `rank^0.1`, with the rank clamped to [0.25, 8]. The effect is small: a tie goes to the concept more of the bundle points to.
+- **Unmatched words.** Under its hits, `find` prints one line, `No concept contains: "x". The ranking used the other words.`, for each query word of which no token is in the index (in no searched bundle, for a multi-bundle search). A compound counts as matched through its parts, a stopword is never listed, and `--json` is unchanged. The line is absent when every word matched. It does not change a score.
+- **Context (`--context`).** For a query of at most 3 terms, the ranking of the query (weight 1.0, its first `2 x limit` hits) is fused by reciprocal rank with the ranking of the context (weight 0.45). A context hit that the query alone ranks deeper than `2 x limit` also gets its query share, read from the first 200 hits (`CONTEXT_POOL`). Before 2026-12-02 such a section was scored as a context-only hit and fell out of the list although it matched both. The replay in `.okf/results/` passes no context, so its scores do not measure this path.
 - **Check before changing.** Under its hits, `find` lists up to 3 decision or architecture concepts that link to the top 3 files, or that those files link to, and that are not among the hits. Deprecated ones are left out. A concept is a decision or architecture by its top folder (`decisions/`, `adr/`, `architecture/`) or its `type`. This list is for drift: an agent sees the rule that governs what it is about to change, even when the task words do not match the rule. On the 12 mined drift cases it found none that the top 5 missed.
 - **Tried and dropped.** Giving decision and architecture concepts more teleport weight, and spreading a share of a file's score to its linked files, both lowered dev MRR. See [the replay results](/results/2026-11-27-transcript-replay.md#graph-prior-and-drift-cases).
+
+# Query syntax
+
+`okf find --query '<query>'` parses one string. A plain `okf find words` never reads this syntax: it builds a query with no weight and no filter (`QuerySpec::plain`), every weight is 1.0, and its scores are the same floats as before. So the held-out scores do not measure `--query`, and `--query` cannot move them.
+
+| Item | Effect |
+|---|---|
+| `word` | Ranks, as in a plain query. |
+| `word^3` | The IDF of its tokens is multiplied by 3, in the BM25 sum and in the coverage factor. `word^` alone uses 2.5 (`QUERY_BOOST`). A weight is above 0 and at most 100; below 1 it lowers the word. |
+| `+word` | A section is a hit only when it holds the word. The word also ranks. |
+| `-word` | A section that holds the word is not a hit. The word does not rank. |
+| `"a b"` | A section is a hit only when its text holds the phrase literally (lowercase; an ASCII phrase also matches text with diacritics). Its words also rank. |
+| `-"a b"` | A section whose text holds the phrase is not a hit. |
+
+- **Holds.** A section holds a word when the word's token is in its term frequencies. These include the file's path, tags, keywords, aliases, title and description, so `-jwt` also removes every section of a file tagged `jwt`. A compound (`task-lifecycle`) is held as its joined form or as all of its parts; one part alone is not enough.
+- **Phrases.** The words of a required phrase are also `+word` filters, so a phrase matches whole words only. This gate is what keeps the cached path from reading every file: it hydrates only files with a section that holds all the words.
+- **One parser, two scorers.** `QuerySpec` (`src/search.rs`) parses the string and owns the filter tests (`passes_terms`, `passes_raw`). `Index::search_spec` and `LoadedCache::search_spec` apply them; `search` is `search_spec` on a plain spec. The cached path reads the postings of the filter tokens and drops entries before it groups them by file. Weights change the base score only, so the 1.6× phrase upper bound stays exact.
+- **Limits.** No field filter (`title:x`): the cache folds all fields into one term frequency per section. Not with `--context`, several phrasings or `okf batch`. The prompt hook never uses it.
+- **Not measured.** No replay holds queries with this syntax (0 of 81 real finds tried an operator), so there is no number yet for whether weights or filters raise the rank of the right file.
 
 # Tuning
 

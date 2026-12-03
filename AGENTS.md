@@ -5,7 +5,7 @@ A Rust CLI that reads an OKF bundle cheaply: `wake`, `find`, `show`, `links`, `l
 Start at `.okf/index.md`. Update the bundle in the same change as the code, and validate it:
 
 ```bash
-uv run ~/.ccp/hub/skills/validate/scripts/okf_validate.py .okf --strict
+okf validate .okf --strict
 ```
 
 ## Rules

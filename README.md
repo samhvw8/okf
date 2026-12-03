@@ -9,6 +9,8 @@ okf show auth/oauth.md#endpoints
 okf index                     # add concepts missing from each folder's index.md (never a second copy of a hand list)
 okf index --adopt             # take over a hand-written index: generate the list inside <!-- okf:index --> markers
 okf index --check             # exit 1 if any concept is missing from its index
+okf changed --since 8h        # files and sections that changed, in every bundle searched here
+okf stale                     # code that changed after the knowledge that describes it (follows .gitignore)
 okf log tail                  # newest log entries
 okf log add --type Fix "..."  # an entry at the top of today, stamped with the local HH:MM
 okf log --none "refactor"     # satisfy stop hook without touching log.md
@@ -82,47 +84,94 @@ curl -fsSL https://raw.githubusercontent.com/samhvw8/okf/main/install.sh | sh
 cargo install --git https://github.com/samhvw8/okf --locked
 ```
 
-## The agent skill
-
-`skills/okf/` is a small skill (`SKILL.md`, about 1 KB) that points agents at `okf guide`, `okf spec` and `okf validate`, plus the `templates/` that `okf init` reads. Install it one of these ways:
+## Quick start
 
 ```bash
-# ccp (Claude Code profile manager): adds this repo as a source and links the skill
-ccp install samhvw8/okf skills/okf --link .
-
-# curl: binary and skill together (refuses to replace an existing folder unless --force)
-curl -fsSL https://raw.githubusercontent.com/samhvw8/okf/main/install.sh | sh -s -- --skill ~/.claude/skills
+curl -fsSL https://raw.githubusercontent.com/samhvw8/okf/main/install.sh | sh   # the binary
+okf install          # the plan: the okf skill and hooks for each agent harness it finds
+okf install --yes    # apply it
+okf init .okf --title "My project"   # in a repo: start a bundle
 ```
 
-Then point `okf init` at the templates, and keep the search cache out of your bundles:
+Or give the job to your agent. Paste this:
+
+```text
+Install okf (https://github.com/samhvw8/okf) for me.
+1. If the okf command is missing, install it: mise use -g github:samhvw8/okf,
+   or curl -fsSL https://raw.githubusercontent.com/samhvw8/okf/main/install.sh | sh
+2. Run okf install and show me the plan. Change nothing yet.
+3. When I agree, run okf install --yes, then okf install --check.
+4. Leave every NOT OURS file as it is and tell me about it.
+5. If this repo has no .okf/ folder, offer okf init .okf --title "<project name>".
+```
+
+After that, the skill gives your agent these commands:
+
+| You type | The agent does |
+|---|---|
+| `/okf setup` | Installs or repairs the skill and hooks (`okf install`) |
+| `/okf update` | Updates the binary, then the installed files |
+| `/okf config` | Sets which bundles okf searches (`okf.config.toml`) |
+| `/okf init` | Starts a bundle in this repo |
+| `/okf stale` | Finds code that changed after its knowledge, and updates the concepts |
+| `/okf changed 8h` | Reports what changed in the bundles |
+| `/okf validate` | Checks the bundle and fixes what it reports |
+
+## Skill and hooks for your agent
+
+`okf install` puts the okf skill and three hooks into the agent harnesses on your machine. It prints its plan first and changes nothing until you pass `--yes`.
 
 ```bash
-export OKF_TEMPLATES=~/.claude/skills/okf/templates
+okf install          # the plan
+okf install --yes    # apply it
+okf install --check  # do the installed files match this okf? (exit 1 when not)
+okf uninstall --yes
+```
+
+| Harness | With [ccp](https://github.com/samhvw8/claude-code-profile) | Without ccp |
+|---|---|---|
+| Claude Code | `ccp install samhvw8/okf skills/okf hooks/okf hooks/okf-stop --link <profile>` | The plugin: `/plugin install okf --marketplace samhvw8/okf` |
+| Codex | The same as without ccp | The same plugin: `codex plugin marketplace add samhvw8/okf`, then `codex plugin add okf@okf`. Trust the hooks once with `/hooks`. |
+| opencode | `plugins/opencode-okf/okf.ts` | The same file, and the skill |
+| omp | `plugins/omp-okf/okf-docs.ts` | The same file, and the skill |
+| pi | The same as without ccp | `plugins/pi-okf/okf-docs.ts`, and the skill |
+| agy | ccp ports the hooks | `plugins/agy-okf/` as `~/.gemini/config/plugins/okf` |
+
+okf runs the owner's command for anything ccp or Claude Code manages, and writes only files of its own. A target it did not write is left as it is (`--force` replaces it). `--no-stop` leaves the Stop hook out, for a profile with its own stop gate. `--harness codex,pi` limits the run to the harnesses you name (`claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`).
+
+What the hooks do:
+
+- `okf hook session-start` tells a new session where the project's bundle is and records a dirty-file/HEAD baseline.
+- `okf hook prompt` injects high-confidence bundle answers (or medium-confidence concept pointers) before a prompt is processed.
+- `okf hook stop` blocks the end of a turn that changed code in a repo with a bundle without updating it (respecting the session baseline, `upkeep`, `covers`, `okf log --none`, and `owner: lead` for agent-ops workers).
+
+The hooks run the `okf` command, so it must be on `PATH`. To keep the search cache and the change journal out of your bundles, set this in your shell profile:
+
+```bash
 export OKF_CACHE_DIR=~/.cache/okf   # otherwise okf writes <bundle>/.okfcache/
 ```
 
-## Claude Code hooks
+The skill (`skills/okf/`, about 1 KB of `SKILL.md`) points agents at `okf guide`, `okf spec` and `okf validate`, and holds the `templates/` that `okf init` reads (`OKF_TEMPLATES=<the skill folder>/templates`). To wire a harness by hand, copy the commands from `hooks/hooks.json`.
 
-`okf hook session-start` tells a new session where the project's bundle is and records a dirty-file/HEAD baseline. `okf hook prompt` injects high-confidence bundle answers (or medium-confidence concept pointers) on `UserPromptSubmit`. `okf hook stop` blocks the end of a turn that changed code in a repo with a bundle without updating it (respecting the session baseline, `upkeep`, `covers`, `okf log --none`, and `owner: lead` for agent-ops workers). Add them to `~/.claude/settings.json`:
+## Search scope
 
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "okf hook session-start", "timeout": 5 }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "okf hook prompt", "timeout": 5 }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "okf hook stop", "timeout": 10 }] }]
-  }
-}
+By default `okf find` and the prompt hook search the nearest `.okf/` (or, in a folder with none, every bundle up to 4 levels down). Two optional files named `okf.config.toml` change that. okf only reads them.
+
+```toml
+# ~/.config/okf.config.toml (or $XDG_CONFIG_HOME/okf.config.toml)
+always = ["~/notes/knowledge", "~/infra/.okf"]  # bundles searched from every folder
+children = 0                                     # levels of child bundles to search, 0 to 4
+symlink_guard = true                             # default: a symlink inside a bundle that leads out of it is not read
 ```
 
-## Antigravity (agy) plugin
-
-`plugins/agy-okf/` ships a ready-to-use `hooks.json` calling `okf hook session-start --format agy`, `okf hook prompt --format agy`, and `okf hook stop --format agy` (`SessionStart`, `PreInvocation`, and `Stop`). To install:
-
-```bash
-# Link or copy plugins/agy-okf into agy's global plugins folder:
-ln -s "$(pwd)/plugins/agy-okf" ~/.gemini/config/plugins/okf
+```toml
+# <project>/okf.config.toml: governs this folder and the ones below it
+children = 1                 # also search bundles one level down
+also = ["libs/shared/.okf"]  # extra bundles inside this project
+always = false               # do not add the user's always list here
 ```
+
+A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1). With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
 
 ## Develop
 

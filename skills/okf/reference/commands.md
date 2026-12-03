@@ -1,0 +1,50 @@
+# /okf commands
+
+What to do when the user types `/okf <word>`. Each row starts with a command of the `okf` binary. If `okf` is not on PATH, do the first step of `setup` first.
+
+| The user types | Do this |
+|---|---|
+| `/okf` (no word), `/okf help` | Print this table's first column with one line each. Then run `okf wake` if the project has a bundle. |
+| `/okf setup` | Follow "Setup" below. |
+| `/okf update` | Follow "Update" below. |
+| `/okf config` | Follow [search-scope.md](search-scope.md). Start with `okf config`. |
+| `/okf init [dir]` | `okf init <dir> --title "<project name>"` (default dir: `.okf` at the repo root). Then `okf guide produce`. |
+| `/okf stale` | Follow "Stale" below. |
+| `/okf changed [time]` | `okf changed --since <time>` (default `24h`; `8h`, `2d`, `yesterday`, a date). Report the overview line and what matters to the task. |
+| `/okf validate [bundle]` | `okf validate <bundle> --strict`. Fix every error and warning, then run it again. |
+| `/okf produce`, `maintain`, `consume` | `okf guide <that word>`, then do what it says for the path the user gave. |
+
+## Setup
+
+1. Run `okf --version`. If the command is missing, install the binary, then go on:
+
+   ```bash
+   mise use -g github:samhvw8/okf    # when mise is installed
+   curl -fsSL https://raw.githubusercontent.com/samhvw8/okf/main/install.sh | sh    # else
+   ```
+
+2. Run `okf install`. It prints a plan and changes nothing. Show the plan to the user.
+3. When the user agrees, run `okf install --yes`. Then run `okf install --check`.
+4. A line with `NOT OURS` names a file okf did not write. Leave it. Tell the user; `--force` replaces it and is the user's call.
+5. Codex: tell the user to open `/hooks` in Codex once and trust the okf hooks.
+6. Tell the user to set `export OKF_CACHE_DIR=~/.cache/okf` in their shell profile, so the cache stays out of their bundles. Do not edit the shell profile unless they ask.
+7. If the project has no `.okf/` folder, offer `okf init .okf --title "<project name>"`.
+
+`okf install --harness <names>` limits the run: `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`. `okf uninstall --yes` removes what `okf install` put in place.
+
+## Update
+
+1. Update the binary the way it was installed: `mise up github:samhvw8/okf`, or run the `curl` line from Setup again.
+2. Run `okf install --check`. When it reports a difference, run `okf install --yes`.
+3. With ccp: `ccp source update samhvw8/okf` updates the skill and the hooks.
+
+## Stale
+
+1. Run `okf stale`. It lists each concept that is older than code it names, and the changed files no concept names.
+2. For each concept in the list: read the newer files, update the concept, and keep its `covers:` or `resource:` right.
+3. For each file no concept names: find the concept that describes it and update that concept. Add the file to its `covers:` globs, so the next run compares the file with that concept. A file that needs a new concept gets one (`okf guide produce`).
+4. Add a log entry: `okf log add --type Update "<what changed>"`.
+5. When a change needs no update (a refactor, a test), run `okf log --none "<reason>"`.
+6. Run `okf validate <bundle> --strict`, then `okf stale` again.
+
+`okf stale --files` prints the files the check reads. `okf stale --check` exits 1 when a bundle is stale.

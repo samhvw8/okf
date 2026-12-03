@@ -71,6 +71,7 @@ tar -xzf "$tmp/$asset" -C "$tmp/bin"
 install -m 0755 "$tmp/bin/okf" "$bin_dir/okf" 2>/dev/null || { cp "$tmp/bin/okf" "$bin_dir/okf"; chmod 0755 "$bin_dir/okf"; }
 echo "okf $version -> $bin_dir/okf"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "note: $bin_dir is not on PATH" ;; esac
+echo "next: okf install    # the plan for the okf skill and hooks in your agent harnesses (--yes applies it)"
 
 if [ -n "$skill_dir" ]; then
   sasset="okf-skill-$version.tar.gz"

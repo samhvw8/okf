@@ -4,6 +4,12 @@
 mod prompt;
 mod session_start;
 mod stop;
+pub(crate) use stop::CodeFilter;
+
+/// When okf log --none last recorded that this repo needs no bundle update.
+pub(crate) fn no_update_time(repo_root: &str) -> Option<i64> {
+    load_no_update(repo_root).map(|n| n.at)
+}
 
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};

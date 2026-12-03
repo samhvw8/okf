@@ -2,6 +2,26 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-03
+* 07:30 **Addition**: The skill takes /okf setup, update, init, stale, changed and validate (skills/okf/reference/commands.md); the session-start text names okf changed and okf stale; the README has a quick start and a prompt to give an agent; version 0.3.0 — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
+* 06:52 **Addition**: okf install also covers Codex (the same plugin, through codex plugin) and pi (an extension file and the skill); --harness takes ccp as a name — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
+* 06:52 **Addition**: okf stale lists code that changed after the knowledge that describes it: every file of the folder that holds .okf/, .gitignore followed, times from git commits; --check exits 1, --files prints the files read — [stale decision](/decisions/2026-12-03-okf-stale.md), [getting started](/getting-started.md)
+
+## 2026-12-02
+* 23:33 **Addition**: Hooks and adapters ship from this repo and call okf hook directly (hooks/okf, hooks/okf-stop, a Claude Code plugin, plugins/opencode-okf, plugins/omp-okf); okf install puts the skill and hooks in place through ccp or each harness's own route, okf uninstall removes them — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
+* 22:55 **Addition**: okf changed reads git for the part of a window that is older than the bundle's journal: commits, and uncommitted edits by their file time — [change journal decision](/decisions/2026-12-02-change-journal.md)
+* 22:21 **Addition**: okf changed --since <time> lists added, changed and removed files and sections, and the log.md entries of the window, for every bundle okf find searches; it reads a journal okf keeps in the cache folder, so no git is needed — [change journal decision](/decisions/2026-12-02-change-journal.md), [getting started](/getting-started.md)
+* 15:19 **Addition**: okf find --query '<query>' takes weights and filters in one string: word^3, +word, -word, "a b", -"a b"; a plain okf find reads none of it and scores as before — [ranking](/design/ranking.md#query-syntax), [getting started](/getting-started.md)
+* 11:48 **Addition**: okf show takes several targets in one call and prints a short file whole (up to 100 lines); okf find names query words no concept holds; --context no longer drops a section that matches query and context; okf show path:0 is an error — [getting started](/getting-started.md), [ranking](/design/ranking.md)
+* 07:04 **Addition**: symlink_guard in the user okf.config.toml (default true): false lets a bundle read symlinks that lead out of it; a project file cannot set it; okf config reports it — [search scope decision](/decisions/2026-12-01-search-scope-config.md).
+* 06:16 **Fix**: A symlinked file or folder inside a bundle that leads out of the bundle is no longer read by okf find, wake, show, the prompt hook or the session-start index; symlinks that stay inside still work — [search scope decision](/decisions/2026-12-01-search-scope-config.md).
+* 00:04 **Addition**: okf.config.toml sets the search scope of okf find and okf hook prompt: a user file (always, children) and the nearest project file (children, also, always = false); a project file reaches nothing outside its folder; okf config prints the set and the errors; with no file the behaviour is unchanged — [search scope decision](/decisions/2026-12-01-search-scope-config.md), [hooks, spec and guide](/design/hooks-spec-guide.md).
+
+## 2026-12-01
+* 22:18 **Addition**: okf show takes a path into another bundle and a line range (path:A-B); okf find searches log.md when concepts have no match; the session-start text and the guide name these and say okf output needs no head — [getting started](/getting-started.md).
+* 22:18 **Fix**: okf hook prompt at a folder with many bundles: a concept is injected only when the prompt names its project, or a prompt term is in its title, file name, keywords or aliases and its score is at least 22 (silence on non-OKF prompts 0.05 -> 1.00 on a fresh set, cross-repo gold hit 0.289 -> 0.174) — [hooks, spec and guide](/design/hooks-spec-guide.md).
+* 21:02 **Update**: Ranking ceiling run: lexical changes (rank fusion, learning to rank, a file-level tf boost) do not hold on a fresh holdout and were not kept; a usage prior and embeddings do, and wait for an owner decision — [ranking ceiling](/results/2026-12-01-ranking-ceiling.md).
+
 ## 2026-11-30
 * 15:53 **Update**: README charts (docs/tokens.svg, accuracy.svg, speed.svg) for okf vs grep, okf_validate.py and the bash hooks — [okf vs the tools it replaced](/results/2026-11-30-okf-vs-old-tools.md).
 * 15:40 **Update**: README gets a "What you gain" section: okf find vs grep, okf validate vs okf_validate.py, okf hooks vs the bash hooks, with measured numbers — [okf vs the tools it replaced](/results/2026-11-30-okf-vs-old-tools.md).

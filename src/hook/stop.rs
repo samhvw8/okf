@@ -108,6 +108,24 @@ const DEFAULT_IGNORE_GLOBS: &[&str] = &[
     "**/*.db",
 ];
 
+/// The stop check's idea of a file that is not code: agent files, lock files, media, and
+/// the bundle's own upkeep.ignore globs. okf stale uses it, so both give the same answer.
+pub(crate) struct CodeFilter {
+    excludes: Vec<Regex>,
+    custom: Vec<String>,
+}
+
+impl CodeFilter {
+    pub(crate) fn new(custom: &[String]) -> Result<Self> {
+        let excludes = EXCLUDE_PATTERNS.iter().map(|p| Regex::new(p)).collect::<Result<_, _>>().map_err(|e| anyhow!("bad exclude pattern: {e}"))?;
+        Ok(Self { excludes, custom: custom.to_vec() })
+    }
+
+    pub(crate) fn skips(&self, path: &str) -> bool {
+        self.excludes.iter().any(|re| re.is_match(&format!(" {path}"))) || matches_ignore(path, &self.custom)
+    }
+}
+
 fn matches_ignore(path: &str, custom_globs: &[String]) -> bool {
     for g in DEFAULT_IGNORE_GLOBS {
         if crate::gate::glob_match(g, path) {

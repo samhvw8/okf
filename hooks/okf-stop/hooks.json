@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "okf hook stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -79,17 +79,28 @@ Use this mode to keep a bundle in sync with reality.
 
 1. Identify which concepts the change affects (search by `resource`, path, or topic). This bookkeeping is exactly what agents are good at — touch every affected file in one pass.
 2. Update the body and `generated.at` (with your own actor in `generated.by`); fix or add cross-links; create new concepts for new assets; mark removed assets `status: deprecated` and note the deprecation in `log.md` rather than silently deleting context. Facing a whole v0.1 bundle rather than a stray field? Do not hand-edit it — run the validator's `--migrate` once.
-3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Run `okf index` to refresh marked `<!-- okf:index -->` blocks and `okf index --check` to list unindexed concepts. Add a dated entry at the top of `log.md` describing what changed. When you add to a timeline section inside a concept, add the new row at the top.
+3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Run `okf index` to refresh marked `<!-- okf:index -->` blocks and `okf index --check` to list unindexed concepts. Add a dated entry at the top of `log.md` describing what changed. Add it with `okf log add "<text>"` (`--type Fix` and so on), not by editing `log.md`: it stamps the time and puts the entry in its place. When you add to a timeline section inside a concept, add the new row at the top.
 4. Validate.
 
 ## Consume
 
 Use a bundle as context.
 
-1. Run `okf wake` for the bundle map, then `okf find <query>` for ranked sections. Read the bundle-root `index.md` first for progressive disclosure, then follow links only into the concepts relevant to the task. For "what changed recently", read `log.md` from the top and stop at the first date older than you need; the top is the latest.
+1. Run `okf wake` for the bundle map, then `okf find <query>` for ranked sections. Read the bundle-root `index.md` first for progressive disclosure, then follow links only into the concepts relevant to the task. For "what changed recently", read `log.md` from the top and stop at the first date older than you need; the top is the latest. `okf changed --since <time>` lists the changed files and sections with those entries.
 2. Weigh what you read: `status: draft`/`deprecated`, a `stale_after` already past, or no `verified` entry all mean "check before relying on this". Treat broken links as not-yet-written knowledge, not errors.
 3. Need a number an `Attested Computation` covers? Run *its* computation with values bound to the declared `parameters` — never write your own query.
 4. If you learn something durable while working, switch to **maintain** and write it back.
+
+Reading with `okf`:
+
+- `okf show <path>` prints a short file whole (up to 100 lines) and a longer file's outline, `okf show <path#section>` one section, and `okf show <path>:A-B` a line range (1-based, inclusive), for example before an edit. Several targets go in one call: `okf show a.md#steps b.md c.md:10-20`.
+- `okf show` also takes a filesystem path in another bundle (`okf show ~/other/.okf/runbooks/deploy.md#steps`); `okf find --all-bundles` searches the bundles of the enclosing workspace.
+- `okf config` prints the bundles `okf find` and the prompt hook search in this folder, and why each is there. An `okf.config.toml` in `~/.config` or in a project folder sets them. A symlink inside a bundle that leads out of it is not read, unless the user file says `symlink_guard = false`.
+- `okf find --query '<query>'` takes one string with weights and filters: `word^3` counts 3 times as much, `+word` must be in a hit, `-word` must not, `"a b"` must be there literally. Example: `okf find --query 'oauth^3 +pkce -jwt "token rotation"'`. Use it when plain words rank the wrong topic first; plain `okf find words` reads none of this syntax.
+- When `okf find` matches no concept it searches `log.md` too and says so. When a query word is in no concept, a line under the hits names it (`No concept contains: "x"`): try another word for it. `okf log tail` and `okf log grep <regex>` read the log without opening it.
+- `okf changed --since 8h` (or `2d`, `yesterday`, `2026-11-25T09:30`, with `--until`) lists what changed in every bundle searched here: files added, changed and removed, the sections that changed, and the `log.md` entries of that time. Use it before `git log` or `ls -t` on a bundle. For the time before its first run in a bundle it reads git, when git tracks the bundle.
+- `okf stale` lists code that changed after the knowledge that describes it: each concept that is older than a file it names (`covers:` or `resource:`), and the changed files no concept names. It reads every file of the folder that holds `.okf/` and follows `.gitignore`. Run it at the start of doc work; `okf stale --check` exits 1 for a git hook or CI. When the code needs no update: `okf log --none "<reason>"`.
+- okf output is already bounded, and a long one comes in parts (`--part N`). Do not pipe it to `head` or `tail`.
 
 ## Validate
 

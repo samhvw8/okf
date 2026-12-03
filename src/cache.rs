@@ -344,7 +344,7 @@ fn u8_to_role(v: u8) -> Role {
 
 // --- Atomic write & cache dir ---
 
-fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let gi = dir.join(".gitignore");
     if !gi.exists() {
@@ -357,7 +357,7 @@ fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) {
+pub(crate) fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) {
     if ensure_cache_dir(dir).is_err() {
         return;
     }
@@ -830,6 +830,16 @@ impl LoadedCache {
                     }
                 }
 
+                // A file set or a stamp that differs from the cache: record what changed for
+                // `okf changed`. A rebuild for the racy-mtime window alone has nothing to record.
+                let files_differ = disk_files.len() != stamps.len()
+                    || disk_files.iter().zip(stamps.iter()).any(|(df, sr)| {
+                        buf.get(sr.rel_off..sr.rel_off + sr.rel_len).and_then(|b| std::str::from_utf8(b).ok()) != Some(df.rel.as_str())
+                            || sr.stamp != Stamp::from_disk(df)
+                    });
+                if files_differ {
+                    crate::changes::observe(root);
+                }
                 // Incremental rebuild reusing unchanged / same-hash cached entries.
                 let old = LoadedCache {
                     root: root.to_path_buf(),
@@ -854,7 +864,9 @@ impl LoadedCache {
             }
         }
 
-        // Cold or corrupt cache: build from scratch.
+        // Cold or corrupt cache: build from scratch. The change journal starts here when
+        // the bundle has none.
+        crate::changes::observe(root);
         Self::build_fresh(
             root,
             &disk_files,
@@ -865,6 +877,12 @@ impl LoadedCache {
             &cpath,
             None,
         )
+    }
+
+    /// Indexed sections, the same count as `Index::n_entries`.
+    #[inline]
+    pub fn entry_count(&self) -> usize {
+        self.header.entry_count
     }
 
     #[inline]
@@ -1073,6 +1091,13 @@ impl LoadedCache {
 
     /// In-place BM25 search over the inverted index with exact upper-bound phrase checking.
     pub fn search(&self, q: &str, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_spec(&search::QuerySpec::plain(q), limit, per_file)
+    }
+
+    /// `search` for a parsed `--query` (see `Index::search_spec`): the same weights and
+    /// filters. Weights change the base score only, so the phrase upper bound stays exact.
+    pub fn search_spec(&self, spec: &search::QuerySpec, limit: usize, per_file: usize) -> Vec<Hit> {
+        let q = spec.text.as_str();
         let terms = self.tok.query_terms(q);
         if terms.is_empty() || self.header.entry_count == 0 {
             return vec![];
@@ -1083,11 +1108,11 @@ impl LoadedCache {
         for t in &terms {
             if let Some((post_off, df)) = self.lookup_term(t) {
                 let df_f = df as f32;
-                let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln();
+                let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * spec.weight(t);
                 idf_sum += idf;
                 postings_list.push(Some((post_off, df, idf)));
             } else {
-                let idf = ((n + 0.5) / 0.5 + 1.0).ln();
+                let idf = ((n + 0.5) / 0.5 + 1.0).ln() * spec.weight(t);
                 idf_sum += idf;
                 postings_list.push(None);
             }
@@ -1115,10 +1140,27 @@ impl LoadedCache {
                 }
             }
         }
+        if spec.has_filters() {
+            // Which entries hold each filter token, read from its postings.
+            let mut holders: FxHashMap<&str, rustc_hash::FxHashSet<u32>> = FxHashMap::default();
+            for t in spec.filter_tokens() {
+                let mut set = rustc_hash::FxHashSet::default();
+                if let Some((post_off, df)) = self.lookup_term(t) {
+                    let mut p = self.inv_postings_off + post_off;
+                    for _ in 0..df {
+                        set.insert(u32::from_le_bytes(self.buf[p..p + 4].try_into().unwrap()));
+                        p += 8;
+                    }
+                }
+                holders.insert(t, set);
+            }
+            acc.retain(|eid, _| spec.passes_terms(|t| holders.get(t).is_some_and(|s| s.contains(eid))));
+        }
         if acc.is_empty() {
             return vec![];
         }
 
+        let needs_raw = spec.needs_raw();
         let phrases = search::extract_phrases(q);
         let name_alts = search::extract_name_alts(q);
         let q_exact = search::norm_exact(q);
@@ -1179,7 +1221,7 @@ impl LoadedCache {
             doc_cands.push((doc_id, base_f, secs));
         }
 
-        if phrases.is_empty() {
+        if phrases.is_empty() && !needs_raw {
             doc_cands.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -1204,9 +1246,15 @@ impl LoadedCache {
             if have_enough && base_f * (PHRASE_BOOST + 0.0001) < cutoff {
                 break;
             }
-            if let Some(d) = self.hydrate_doc(doc_id) {
+            let hydrated = self.hydrate_doc(doc_id);
+            if needs_raw && hydrated.is_none() {
+                // A phrase filter cannot be checked on a file that is gone: it is no hit.
+                continue;
+            }
+            if let Some(d) = hydrated {
                 let mut boosted = false;
-                for (_, sec_id, score) in &mut secs {
+                let mut failed: Vec<u32> = Vec::new();
+                for (eid, sec_id, score) in &mut secs {
                     let raw = if *sec_id == usize::MAX {
                         format!("{} {}", d.meta.title, d.meta.description).to_lowercase()
                     } else if let Some(s) = d.sections.get(*sec_id) {
@@ -1221,6 +1269,10 @@ impl LoadedCache {
                     } else {
                         String::new()
                     };
+                    if needs_raw && !spec.passes_raw(&raw) {
+                        failed.push(*eid);
+                        continue;
+                    }
                     let mut matched_phrase = phrases.iter().any(|p| raw.contains(p.as_str()));
                     if !matched_phrase && !raw.is_ascii() && phrases.iter().any(|p| p.is_ascii()) {
                         let folded_raw = search::fold_diacritics(&raw);
@@ -1229,6 +1281,12 @@ impl LoadedCache {
                     if matched_phrase {
                         *score *= PHRASE_BOOST;
                         boosted = true;
+                    }
+                }
+                if !failed.is_empty() {
+                    secs.retain(|(eid, _, _)| !failed.contains(eid));
+                    if secs.is_empty() {
+                        continue;
                     }
                 }
                 if boosted {
@@ -1313,48 +1371,14 @@ impl LoadedCache {
         if self.tok.query_terms(q).len() > 3 {
             return self.search(q, limit, per_file);
         }
-        let primary = self.search(q, limit * 2, per_file);
+        let deep = self.search(q, (limit * 2).max(search::CONTEXT_POOL), per_file);
         let secondary = self.search(c, limit * 2, per_file);
-        if secondary.is_empty() {
-            return primary.into_iter().take(limit).collect();
-        }
-        let mut fused: FxHashMap<(usize, usize), f32> = FxHashMap::default();
-        for (rank, h) in primary.iter().enumerate() {
-            *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
-        }
-        for (rank, h) in secondary.iter().enumerate() {
-            *fused.entry((h.doc, h.sec)).or_insert(0.0) += 0.45 / (10.0 + rank as f32);
-        }
-        let mut file_best: FxHashMap<usize, f32> = FxHashMap::default();
-        for ((d, _), s) in &fused {
-            let e = file_best.entry(*d).or_insert(0.0);
-            *e = e.max(*s);
-        }
-        let mut v: Vec<Hit> = fused
-            .into_iter()
-            .map(|((doc, sec), score)| Hit { doc, sec, score })
-            .collect();
-        v.sort_by(|a, c| {
-            file_best[&c.doc]
-                .partial_cmp(&file_best[&a.doc])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.doc.cmp(&c.doc))
-                .then(c.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        let mut per: FxHashMap<usize, usize> = FxHashMap::default();
-        let mut out = Vec::new();
-        for h in v {
-            let cnt = per.entry(h.doc).or_insert(0);
-            if *cnt >= per_file {
-                continue;
-            }
-            *cnt += 1;
-            out.push(h);
-            if out.len() >= limit {
-                break;
-            }
-        }
-        out
+        search::fuse_context(deep, secondary, limit, per_file)
+    }
+
+    /// The query words that no indexed entry holds (see `search::unmatched_words`).
+    pub fn unmatched_words(&self, q: &str) -> Vec<String> {
+        search::unmatched_words(&self.tok, q, |t| self.lookup_term(t).is_some_and(|(_, df)| df > 0))
     }
 
     pub fn related(&self, hits: &[Hit], top_files: usize, max: usize) -> Vec<usize> {

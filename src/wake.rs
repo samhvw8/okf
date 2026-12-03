@@ -27,7 +27,7 @@ fn fmt_num(n: usize) -> String {
 fn last_touched(b: &Bundle) -> (HashMap<String, String>, Vec<(String, usize)>) {
     let mut m = HashMap::new();
     let mut dates = Vec::new();
-    let Ok(text) = std::fs::read_to_string(b.root.join("log.md")) else { return (m, dates) };
+    let Ok(text) = crate::bundle::read_file(&b.root, "log.md") else { return (m, dates) };
     let mut date = String::new();
     for l in text.lines() {
         if let Some(d) = l.strip_prefix("## ") {

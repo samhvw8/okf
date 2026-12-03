@@ -334,28 +334,53 @@ fn upsert(out: &mut Vec<(Yv, Yv)>, k: Yv, v: Yv) {
     }
 }
 
-fn node(evs: &[Event], i: &mut usize, anchors: &mut HashMap<usize, Yv>) -> Result<Yv, LoadError> {
+/// The most nodes one document may build, aliases expanded. This loader copies an
+/// anchored value at each alias, so nested aliases ("billion laughs") multiply: 40 short
+/// lines ask for 9^40 nodes. Real frontmatter has tens of nodes, a large one a few
+/// thousand. At this limit the load fails after copying at most about a megabyte or two.
+const MAX_NODES: usize = 100_000;
+
+/// An anchored value and the number of nodes it holds.
+type Anchors = HashMap<usize, (Yv, usize)>;
+
+/// Count `n` more nodes; fail once the document passes MAX_NODES.
+fn spend(used: &mut usize, n: usize) -> Result<(), LoadError> {
+    *used = used.saturating_add(n);
+    if *used > MAX_NODES {
+        return Err(yaml_err(format!("aliases expand to more than {MAX_NODES} nodes")));
+    }
+    Ok(())
+}
+
+fn node(evs: &[Event], i: &mut usize, anchors: &mut Anchors, used: &mut usize) -> Result<Yv, LoadError> {
     let ev = evs.get(*i).ok_or_else(|| yaml_err("unexpected end of event stream"))?.clone();
     *i += 1;
+    let start = *used;
+    spend(used, 1)?;
     match ev {
         Event::Scalar(value, style, anchor, tag) => {
             let tag_ref: Option<&Tag> = tag.as_deref();
             let v = scalar(&value, style, tag_ref)?;
             if anchor != 0 {
-                anchors.insert(anchor, v.clone());
+                anchors.insert(anchor, (v.clone(), *used - start));
             }
             Ok(v)
         }
-        Event::Alias(id) => anchors.get(&id).cloned().ok_or_else(|| yaml_err("found undefined alias")),
+        Event::Alias(id) => {
+            // Charge the copy before making it.
+            let (v, size) = anchors.get(&id).ok_or_else(|| yaml_err("found undefined alias"))?;
+            spend(used, *size)?;
+            Ok(v.clone())
+        }
         Event::SequenceStart(anchor, _) => {
             let mut items = Vec::new();
             while !matches!(evs.get(*i), Some(Event::SequenceEnd) | None) {
-                items.push(node(evs, i, anchors)?);
+                items.push(node(evs, i, anchors, used)?);
             }
             *i += 1;
             let v = Yv::Seq(items);
             if anchor != 0 {
-                anchors.insert(anchor, v.clone());
+                anchors.insert(anchor, (v.clone(), *used - start));
             }
             Ok(v)
         }
@@ -366,7 +391,7 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut HashMap<usize, Yv>) -> Resul
                 let is_merge = matches!(&evs[*i], Event::Scalar(v, ScalarStyle::Plain, _, None) if v.as_ref() == "<<");
                 if is_merge {
                     *i += 1;
-                    match node(evs, i, anchors)? {
+                    match node(evs, i, anchors, used)? {
                         Yv::Map(m) => merges.push(m),
                         Yv::Seq(items) => {
                             for it in items {
@@ -379,11 +404,11 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut HashMap<usize, Yv>) -> Resul
                         _ => return Err(yaml_err("expected a mapping or list of mappings for merging")),
                     }
                 } else {
-                    let k = node(evs, i, anchors)?;
+                    let k = node(evs, i, anchors, used)?;
                     if matches!(k, Yv::Seq(_) | Yv::Map(_)) {
                         return Err(yaml_err("found unhashable key"));
                     }
-                    let v = node(evs, i, anchors)?;
+                    let v = node(evs, i, anchors, used)?;
                     explicit.push((k, v));
                 }
             }
@@ -399,7 +424,7 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut HashMap<usize, Yv>) -> Resul
             }
             let v = Yv::Map(out);
             if anchor != 0 {
-                anchors.insert(anchor, v.clone());
+                anchors.insert(anchor, (v.clone(), *used - start));
             }
             Ok(v)
         }
@@ -499,7 +524,8 @@ pub fn safe_load(text: &str) -> Result<Yv, LoadError> {
         }
     }
     let mut i = 0;
-    let mut anchors = HashMap::new();
+    let mut anchors: Anchors = HashMap::new();
+    let mut used = 0usize;
     let mut docs = 0;
     let mut root = Yv::Null;
     while i < events.len() {
@@ -513,7 +539,7 @@ pub fn safe_load(text: &str) -> Result<Yv, LoadError> {
                 }
                 i += 1;
                 if !matches!(events.get(i), Some(Event::DocumentEnd) | Some(Event::DocumentStart(_)) | Some(Event::StreamEnd) | None) {
-                    root = node(&events, &mut i, &mut anchors)?;
+                    root = node(&events, &mut i, &mut anchors, &mut used)?;
                 }
             }
             _ => return Err(yaml_err("unexpected event at document level")),

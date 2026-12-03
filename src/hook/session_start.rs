@@ -73,12 +73,14 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         }
         out.extend_from_slice(
             format!(
-                "<okf_docs>\nThis project's knowledge lives in an OKF (Open Knowledge Format) bundle: `{bundle}`\n- Use `okf find <query>` and `okf show <path#section>` before grep or cat on `.okf`.\n- Run `okf guide` (or load the `okf` skill) before writing or restructuring it: work from the spec, not from memory of OKF.\n- Treat the bundle as the project's documentation: consult it when it bears on the task, and update it in the same change as the code it describes.\n"
+                "<okf_docs>\nThis project's knowledge lives in an OKF (Open Knowledge Format) bundle: `{bundle}`\n- Use `okf find <query>` and `okf show <path#section>` before grep or cat on `.okf`. `okf show` also takes a line range (`path:A-B`) and a path in another bundle; `okf find --all-bundles` searches the bundles of the enclosing workspace.\n- okf output is already bounded: do not pipe it to head or tail.\n- Add log entries with `okf log add`, not by editing `log.md`.\n- `okf changed --since 8h` lists what changed in the bundle; `okf stale` lists code that changed after the knowledge that describes it.\n- Run `okf guide` (or load the `okf` skill) before writing or restructuring it: work from the spec, not from memory of OKF.\n- Treat the bundle as the project's documentation: consult it when it bears on the task, and update it in the same change as the code it describes.\n"
             )
             .as_bytes(),
         );
         let index = format!("{bundle}/index.md");
-        if Path::new(&index).is_file() {
+        // An index.md that is a symlink out of the bundle is not printed: it is not the bundle's text.
+        let index_inside = crate::bundle::resolves_inside(&crate::bundle::canon_root(Path::new(&bundle)), Path::new(&index));
+        if Path::new(&index).is_file() && index_inside {
             out.extend_from_slice(format!("--- {index} ---\n").as_bytes());
             match std::fs::read(&index) {
                 Ok(data) => {

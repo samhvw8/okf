@@ -31,6 +31,8 @@ fn run_okf(cwd: &Path, args: &[&str], envs: &[(&str, &str)], stdin_data: Option<
     let mut cmd = Command::new(bin());
     cmd.current_dir(cwd).args(args);
     cmd.env_remove("OKF_NO_PROMPT_HOOK").env_remove("OKF_PROMPT_HOOK");
+    // The developer's own ~/.config/okf.config.toml must not change what these tests search.
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-okf-test-config");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -639,4 +641,78 @@ fn b_index_never_duplicates_a_hand_written_list() {
     run_okf(&dir, &["index", "--adopt"], &[], None);
     let adopted = fs::read_to_string(b.join("tools/index.md")).unwrap();
     assert!(adopted.contains("<!-- okf:index -->") && adopted.starts_with(&after.trim_end_matches('\n').to_string()), "--adopt appends the marked block");
+}
+
+// ---- prompt hook: multi-bundle gate, per-session dedup, agent-message skip ----
+
+fn hook_prompt(cwd: &Path, state: &Path, prompt: &str, session: Option<&str>) -> String {
+    let mut v = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": cwd.to_string_lossy()});
+    if let Some(s) = session {
+        v["session_id"] = Value::String(s.to_string());
+    }
+    let out = run_okf(cwd, &["hook", "prompt"], &[("TMPDIR", state.to_str().unwrap())], Some(&v.to_string()));
+    assert!(out.status.success(), "hook prompt must exit 0");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// A workspace root without a bundle of its own, with five 12-concept bundles
+/// below it whose titles and bodies use everyday development words.
+fn synthetic_workspace(name: &str) -> PathBuf {
+    let ws = tempdir(name);
+    let topics = [
+        ("commit-and-push", "Commit and push conventions", "How we commit, push a branch and open the PR"),
+        ("running-tests", "Running the tests again", "Run the tests, check which test failed and why"),
+        ("check-status", "Check status of the build", "Check status, see if the build did pass or fail"),
+        ("error-handling", "Where an error comes from", "Why did that fail: read the error message and the output"),
+        ("file-layout", "Files and folders", "List the files in this folder, format the file, temp files"),
+        ("background-jobs", "Background process and server", "Kill or restart the background process, is the server still running"),
+        ("review-notes", "Review and summary notes", "Summarize what we did, next steps, anything left to review"),
+        ("naming", "Rename to shorter names", "Use shorter variable names, make it simpler"),
+        ("versions", "Previous version and revert", "Go back to the previous version, undo or revert the last change"),
+        ("viet-notes", "Ghi chú làm việc", "Chạy lại test, commit rồi push, kiểm tra lại giúp mình, làm tiếp đi, cảm ơn"),
+        ("speed", "Why it is slow", "How long will this take, can we do this faster, what is taking so long"),
+        ("options", "Options and recommendation", "Which one do you recommend, the first one or the second approach"),
+    ];
+    for project in ["billing-api", "media-tools", "site-notes", "gateway", "labbook"] {
+        let b = ws.join(project).join(".okf");
+        write(&b.join("index.md"), "---\nokf_version: '0.2'\n---\n# Index\n");
+        for (i, (stem, title, text)) in topics.iter().enumerate() {
+            let body = format!("{text}. ").repeat(3 + (i % 3));
+            write(
+                &b.join(format!("guides/{stem}.md")),
+                &format!("---\ntype: Guide\ntitle: {title}\ndescription: {text}\n---\n# Notes\n{body}\n\n# More\n{body}\n"),
+            );
+        }
+    }
+    write(
+        &ws.join("billing-api/.okf/decisions/0001-invoice-rounding.md"),
+        "---\ntype: Decision\ntitle: Invoice rounding uses banker's rounding\ndescription: Round invoice totals half to even\nkeywords: [invoice, rounding]\n---\n# Decision\nInvoice totals round half to even. Never round per line item.\n",
+    );
+    ws
+}
+
+fn fixture_prompts() -> Vec<String> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/non_okf_prompts.txt");
+    fs::read_to_string(p).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+#[test]
+fn f_multi_bundle_root_stays_silent_on_non_okf_prompts() {
+    let ws = synthetic_workspace("f-multi");
+    let state = tempdir("f-multi-state");
+    let prompts = fixture_prompts();
+    assert!(prompts.len() >= 100, "fixture shrank to {}", prompts.len());
+    let fired: Vec<&String> = prompts.iter().filter(|p| !hook_prompt(&ws, &state, p, None).is_empty()).collect();
+    let silence = 1.0 - fired.len() as f64 / prompts.len() as f64;
+    assert!(silence >= 0.95, "multi-bundle silence {silence:.3} < 0.95; fired on: {fired:?}");
+
+    // A prompt that names the project still gets that bundle's concept.
+    let out = hook_prompt(&ws, &state, "in billing-api, how do we do invoice rounding?", None);
+    assert!(out.contains("billing-api/.okf/decisions/0001-invoice-rounding.md"), "named project lost its hit:\n{out}");
+
+    // Inside one bundle the single-bundle gate is unchanged: the same words answer there.
+    let inside = ws.join("billing-api");
+    fs::create_dir_all(inside.join(".git")).unwrap();
+    let out = hook_prompt(&inside, &state, "how do we do invoice rounding?", None);
+    assert!(out.contains("decisions/0001-invoice-rounding.md"), "single bundle lost its hit:\n{out}");
 }

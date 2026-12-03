@@ -26,12 +26,72 @@ generated: { by: claude-code/claude-haiku-5-5, at: 2026-11-28T22:00:00+07:00 }
   - When `upkeep.owner: lead` and termctl's `registry.json` shows an active lease for the current terminal pane under a lead, the stop hook skips blocking. Block text names the exact commands (`okf log add`, `okf index`, `okf validate`, `okf log --none`).
 - **`okf index [--check] [--adopt]` (`src/index.rs`)**: an `index.md` with `<!-- okf:index --> ... <!-- /okf:index -->` markers gets the generated block replaced (dated concepts newest first with ISO date prefix), leaving text outside the markers untouched. A hand-written `index.md` without markers is never given a second copy of its list (0.2.1): only concepts and sub-folders it does not link yet are appended as plain lines; `--adopt` appends the full marked block instead, to take the index over; `--check` exits 1 with missing concepts; `okf hook stop` also reports new concepts missing from their index. Not added to `okf validate` to preserve Python oracle parity.
 - **Steering (`src/hook/prompt.rs`, `src/hook/session_start.rs`, `src/main.rs`)**:
-  - `okf hook prompt` (`UserPromptSubmit` / agy `PreInvocation`) uses a tiered gate: HIGH injects top 3–5 section pointers with one-line snippets and applying decisions (~2,500 char cap); MEDIUM injects only concept titles; otherwise silent. Skips `<task-notification>`, `[agent-ops from ...]`, `[task ...]`, and `<system-reminder>` blocks; exits 0 with no output on any error.
+  - `okf hook prompt` (`UserPromptSubmit` / agy `PreInvocation`) uses a tiered gate: HIGH injects top 3–5 section pointers with one-line snippets and applying decisions (~2,500 char cap); MEDIUM injects only concept titles; otherwise silent. Skips `<task-notification>`, `[agent-ops from ...]`, `[task ...]` and `<system-reminder>` blocks; exits 0 with no output on any error. The multi-bundle gate is in "Prompt hook at a multi-bundle root" below.
   - `okf hook session-start` steers agents to `okf find` and `okf show` before grep or cat on `.okf`.
+  - Its text also says, in three short lines: `okf show` takes a line range (`path:A-B`) and a path in another bundle, and `okf find --all-bundles` searches every bundle; okf output is already bounded, so do not pipe it to head or tail; log entries are added with `okf log add`, not by editing `log.md`. These come from a usage audit of real sessions (agents piped okf to `head`, edited `log.md` by hand, and ran `sed -n A,Bp` on bundle files). The block grew by 254 bytes (631 to 885 on a fixture with a one-line index). `okf guide` carries the same points under Consume and Maintain.
+  - `okf show <path>:<from>-<to>` prints a line range (1-based, inclusive; the end is clamped; a bad range is an error) under a `── path (lines A-B of N, ~tok) ──` header. It replaces `sed -n A,Bp` before an edit.
+  - `okf show` infers the bundle from a filesystem path that runs through a `.okf/` folder (`bundle::split_bundle_path`: absolute, `~/`, or relative to the working directory; the deepest existing `.okf` wins). Follow-up commands in its output keep the typed path. An explicit `--bundle` wins. `okf log` takes no path, so it still needs the working directory or `--bundle`.
+  - `okf find` with no concept match searches `log.md` (as `--log`) and prints the entries under `No match for "q" in concepts. From log.md (what --log searches):`. Only the human-readable path does this: `--json`, `okf batch` and the multi-bundle search are unchanged, so the evaluation sees the same output.
   - `okf show` outlines include `~tok` per section, and capped sections end with named gap pointers (`lines X-Y of path#section omitted (~N tok) — okf show path#section --all returns them`).
 - **Antigravity (`agy`) support (`--format agy`, `plugins/agy-okf/hooks.json`)**: `session-start`, `prompt`, and `stop` accept camelCase agy payloads (`conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, `lastUserInput`, `continuationActive`) and emit agy `injectSteps` (`systemMessage`) or `{"decision":"continue","reason":...}`.
 
 The hook commands print the same bytes as the bash originals. `steps_aside` keeps bash's same-folder check (via `current_exe`) and supports `--no-step-aside` for project-local shims.
+
+# Prompt hook at a multi-bundle root
+
+Added 2026-12-01 in `src/hook/prompt.rs`. The single-bundle thresholds (P5) did not change.
+
+## Multi-bundle gate
+
+When the cwd has no bundle of its own, the hook searches every bundle below it. The single-bundle gate was calibrated on one bundle. The best score of 81 bundles clears it on almost any prompt.
+
+So at a multi-bundle root a concept must pass its own single-bundle gate and be anchored (`multi_qualifies`):
+
+- the prompt names the bundle's project folder (a prompt term is a token of the folder name), or
+- a prompt term is in the concept's title, file name, keywords or aliases, and its BM25 score is at least 22 (`MULTI_MIN_SCORE`).
+
+Only anchored concepts are injected. The tier is HIGH when the best anchored concept is HIGH, or an anchored HIGH decision is in the top five.
+
+Measured at `cwd=~` (81 bundles). Silence: the first 143 lines of `tests/fixtures/non_okf_prompts.txt` (written for this, English and Vietnamese, short and long). Hit: 357 dev-split task events of `data/replay/claude/task.jsonl`; a hit is an injected path that is a gold file of the right bundle.
+
+| Gate | Silence (n=143) | Prompts with output (n=357) | Gold hit | Hit per output |
+|---|---:|---:|---:|---:|
+| 0.2.2: best of all bundles through the single-bundle gate | 0.077 | 0.863 | 0.289 | 0.334 |
+| HIGH only | 0.594 | 0.468 | 0.176 | 0.377 |
+| Bar grows with bundle count: `s >= 10 + 2 ln K`, `s/q >= 1.4` | 0.951 | 0.266 | 0.112 | 0.421 |
+| `s >= 10 + 3 ln K`, `s/q >= 1.4` | 0.979 | 0.230 | 0.109 | 0.476 |
+| Project name in the prompt only | 1.000 | 0.232 | 0.129 | 0.554 |
+| Best bundle beats the next by 1.5x, HIGH bar | 0.923 | 0.193 | 0.095 | 0.493 |
+| `s >= 26` | 0.951 | 0.392 | 0.193 | 0.493 |
+| `s >= 30` | 0.965 | 0.356 | 0.190 | 0.535 |
+| `s >= 26` or name | 0.951 | 0.417 | 0.199 | 0.477 |
+| Field hit and `s >= 14`, or name | 0.944 | 0.384 | 0.199 | 0.518 |
+| Field hit and `s >= 18`, or name | 0.972 | 0.319 | 0.176 | 0.553 |
+| **Field hit and `s >= 22`, or name (chosen)** | **1.000** | **0.303** | **0.174** | **0.574** |
+| Field hit and `s >= 22`, no name rule | 1.000 | 0.269 | 0.160 | 0.594 |
+
+How it was chosen. The 143 prompts were split in two by `md5(prompt) % 2`. `Field hit and s >= 14, or name` was tuned on one half (55 of 55 silent) and scored 80 of 88 (0.909) on the other: a fit at the edge did not hold. The floor was then moved to 22, the middle of a flat stretch (hit 0.176 at 18, 0.174 at 22, 0.171 at 26), using all 143. A fresh set of 62 prompts, written before any score was seen (lines 144 to 205 of the fixture), was scored once: 62 of 62 silent (0.2.2: 3 of 62). The plain score floors that look better in the table fail on that fresh set (`s >= 26`: 0.855, `s >= 30`: 0.871), because a long Vietnamese prompt scores 45 to 55 in a Vietnamese bundle without naming anything in a title.
+
+Cost: gold hit at `cwd=~` falls from 0.289 to 0.174. What is injected is right more often (0.574 against 0.334 per output).
+
+The floor was measured at one bundle count (81). It is not scaled by the number of bundles.
+
+# Search scope from okf.config.toml
+
+Added 2026-12-01 in `src/config.rs`. The rules and their reasons are in [the decision](/decisions/2026-12-01-search-scope-config.md). This section says what the hook and `okf find` do with it.
+
+- `config::resolve(cwd)` returns the search set: the own bundle, child bundles down to `children` levels below the anchor (the own bundle's project folder, or the cwd when it has no bundle), the project file's `also`, and the user file's `always`. A project file's `children` never reach a bundle outside that file's folder. Project files count only under `$HOME`, and the user file is never one. `okf find` (without `--bundle`, `--workspace` or `--all-bundles`) and `okf hook prompt` both call it. `okf show`, `log`, `validate`, `wake`, `links`, the stop hook and session-start do not.
+- No valid config file: the code above runs unchanged, with the down-scan and the multi-bundle gate. `tests/fixtures/config_no_config_golden.txt` holds its output.
+- Set is the own bundle alone: the single-bundle path runs. Same bytes as with no config.
+- Set is empty: no output from the hook; `okf find` fails with the "no .okf/ bundle found" error. No down-scan.
+- Set has other bundles: `evaluate_multi_bundle` runs with a `ScopeSet` and hands the hits to `select_scoped`. The own bundle keeps the single-bundle gate (its top hit sets the tier). A concept of any other bundle must pass its bundle's gate and be anchored (`multi_qualifies`, the same rule as the down-scan; a bundle that is its own root is named by its folder). When no other bundle has an anchored hit, `select_scoped` returns nothing and the single-bundle path answers for the own bundle, same bytes as with no config. Otherwise own hits come first, then the others by score, at most 4 files; the own bundle takes at most 3 when another bundle has a hit. The block is HIGH when the best shown concept is HIGH. Own concepts print bundle-relative; the others print a path `okf show` takes from the cwd: relative for a `.okf` folder below the cwd, else `~/...`, else absolute; a bundle that is its own root always gets `~/...` or absolute. The note of a HIGH block names the search scope.
+- `okf find` with other bundles in the set: `find_multi_bundle` runs with a `FindScope`. It has no gate. It reads each bundle through its cache, honours `--context`, prints own hits without a label and with a plain `okf show` footer, and adds one line per other bundle shown (`[label] is okf --bundle <path> show <path#section>`).
+- `okf show` takes an absolute or `~/` path into a bundle root with no `.okf` in its path (`config::split_bare_bundle_path`), so those hook pointers can be read.
+- Errors give one line on stderr: the first error with its file, then `(+N more: run okf config)`. The write ignores a closed stderr, and the hook still exits 0. A broken user file is as if absent. A broken nearest project file narrows the set to the own bundle (no children, `also`, `always`, outer file or down-scan).
+- `okf show` tries the typed path as a file before it reads a trailing `:N` or `:N-M` as a line range, so a file name with a colon opens.
+- `okf config [--json]` prints the files read, the set with a reason per bundle, and the errors. It exits 1 when there is an error.
+
+Measured on this repo with three `always` bundles (640, 90 and 35 concepts): the hook takes 14.1 ms against 5.8 ms (median of 20), and is silent on 0.966 of the non-OKF prompt fixture in both cases. Without the anchor rule on the other bundles it was silent on 0.171. The table is in the decision.
 
 # Checks
 
@@ -59,4 +119,4 @@ The real-transcript run gives no block in any copy. It shows that the parse and 
 
 # Runs
 
-Nothing new runs. The hooks still point at the bash scripts. Switching `hooks.json` to `okf hook` is a separate change for the owner.
+Nothing new runs. The hooks still point at the bash scripts. Switching `hooks.json` to `okf hook` is a separate change for the owner. `okf.config.toml` is read only; no command writes it.

@@ -103,8 +103,21 @@ struct IgnoreRule {
     is_dir: bool,
 }
 
+/// A .okfignore larger than this is not read.
+const MAX_IGNORE_BYTES: u64 = 1 << 20;
+
+/// The bytes of `<root>/.okfignore`, read only when it is a regular file of a sane size:
+/// a FIFO or a device there would block the load. Empty otherwise.
+fn read_ignore_file(root: &Path) -> Vec<u8> {
+    let path = root.join(".okfignore");
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_IGNORE_BYTES => std::fs::read(&path).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn read_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
-    let Ok(text) = std::fs::read_to_string(root.join(".okfignore")) else {
+    let Ok(text) = String::from_utf8(read_ignore_file(root)) else {
         return Vec::new();
     };
     let mut rules = Vec::new();
@@ -152,11 +165,19 @@ fn count_ignored_entry(root: &Path, rule: &IgnoreRule) -> usize {
     let Ok(meta) = std::fs::metadata(&target) else {
         return 0;
     };
+    let canon = canon_root(root);
+    if !resolves_inside(&canon, &target) {
+        return 0;
+    }
     if meta.is_dir() {
         WalkDir::new(&target)
             .follow_links(true)
             .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || (!e.file_name().to_string_lossy().starts_with('.')
+                        && !(e.path_is_symlink() && !resolves_inside(&canon, e.path())))
+            })
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file() && is_concept_md(e.path()))
             .count()
@@ -187,6 +208,30 @@ pub fn discover(start: &Path) -> Result<PathBuf> {
         }
     }
     bail!("no .okf/ bundle found from {} up to its git root; pass --bundle", start.display())
+}
+
+/// A filesystem path that runs through a `.okf/` folder, split into (bundle root, path inside the bundle).
+/// `p` may be absolute, start with `~/`, or be relative to `cwd`. The deepest `.okf` component that is a
+/// real folder wins. None when the path names no existing `.okf/` folder, or nothing inside it.
+pub fn split_bundle_path(p: &str, cwd: &Path) -> Option<(PathBuf, String)> {
+    let full = match p.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        None if Path::new(p).is_absolute() => PathBuf::from(p),
+        None => cwd.join(p),
+    };
+    let comps: Vec<_> = full.components().collect();
+    for i in (0..comps.len().saturating_sub(1)).rev() {
+        if comps[i].as_os_str() != ".okf" {
+            continue;
+        }
+        let root: PathBuf = comps[..=i].iter().collect();
+        if !root.is_dir() {
+            continue;
+        }
+        let rel: Vec<String> = comps[i + 1..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        return Some((root, rel.join("/")));
+    }
+    None
 }
 
 /// Find all `.okf/` bundles below `start` up to `max_depth` directory levels.
@@ -281,7 +326,7 @@ pub fn ignore_file_bytes(root: &Path, ignore: bool) -> Vec<u8> {
     if !ignore {
         return Vec::new();
     }
-    std::fs::read(root.join(".okfignore")).unwrap_or_default()
+    read_ignore_file(root)
 }
 
 pub fn count_ignored(root: &Path, opts: LoadOpts) -> Vec<IgnoredEntry> {
@@ -310,6 +355,7 @@ fn collect_par_stat(root: &Path, rules: &[IgnoreRule]) -> Vec<DiskFile> {
     use std::os::unix::fs::MetadataExt;
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    let canon = std::cell::OnceCell::new();
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
@@ -339,6 +385,9 @@ fn collect_par_stat(root: &Path, rules: &[IgnoreRule]) -> Vec<DiskFile> {
                 }
                 candidates.push((path, rel));
             } else if ft.is_symlink() {
+                if !resolves_inside(canon.get_or_init(|| canon_root(root)), &path) {
+                    continue;
+                }
                 let Ok(m) = std::fs::metadata(&path) else { continue };
                 if m.is_dir() {
                     if !rules.is_empty() && is_ignored(rules, &rel, true) {
@@ -433,6 +482,7 @@ fn collect_macos_bulk(root: &Path, rules: &[IgnoreRule]) -> Vec<DiskFile> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     let mut buf = vec![0u8; 64 * 1024];
+    let canon = std::cell::OnceCell::new();
 
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else { continue };
@@ -565,6 +615,9 @@ fn collect_macos_bulk(root: &Path, rules: &[IgnoreRule]) -> Vec<DiskFile> {
                         out.push(DiskFile { rel, path, size, mtime_ns, ctime_ns, ino });
                     }
                 } else if obj_type == VLNK {
+                    if !resolves_inside(canon.get_or_init(|| canon_root(root)), &path) {
+                        continue;
+                    }
                     let Ok(m) = std::fs::metadata(&path) else { continue };
                     if m.is_dir() {
                         if !rules.is_empty() && is_ignored(rules, &rel, true) {
@@ -602,11 +655,15 @@ pub fn load(root: &Path) -> Result<Bundle> {
 pub fn load_with(root: &Path, opts: LoadOpts) -> Result<Bundle> {
     let rules = if opts.ignore { read_ignore_rules(root) } else { Vec::new() };
     let mut paths = Vec::new();
+    let canon = std::cell::OnceCell::new();
     for e in WalkDir::new(root).follow_links(true).into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
         }
         if e.file_name().to_string_lossy().starts_with('.') {
+            return false;
+        }
+        if e.path_is_symlink() && !resolves_inside(canon.get_or_init(|| canon_root(root)), e.path()) {
             return false;
         }
         if !rules.is_empty() {
@@ -650,8 +707,41 @@ pub fn load_with(root: &Path, opts: LoadOpts) -> Result<Bundle> {
     Ok(Bundle { root: root.to_path_buf(), docs, ignored })
 }
 
+/// On by default. `symlink_guard = false` in the user okf.config.toml turns it off (set once, in main).
+static SYMLINK_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_symlink_guard(on: bool) {
+    SYMLINK_GUARD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True when `path` resolves inside `canon_root` (a canonical bundle root). A symlink that leads
+/// out of the bundle, or cannot be resolved, gives false: a bundle only reads its own files.
+pub fn resolves_inside(canon_root: &Path, path: &Path) -> bool {
+    if !SYMLINK_GUARD.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    std::fs::canonicalize(path).map(|c| c.starts_with(canon_root)).unwrap_or(false)
+}
+
+/// The canonical form of a bundle root, or the root as given when it cannot be resolved.
+pub fn canon_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 pub fn read_file(root: &Path, rel: &str) -> Result<String> {
-    std::fs::read_to_string(root.join(rel)).with_context(|| format!("cannot read {rel} in {}", root.display()))
+    let path = root.join(rel);
+    // A path the caller wrote with `..` or as absolute is the caller's own choice and is not
+    // checked. Any other path that ends outside the bundle got there through a symlink.
+    let rel_path = Path::new(rel);
+    let lexical = rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    if !lexical && SYMLINK_GUARD.load(std::sync::atomic::Ordering::Relaxed) {
+        if let (Ok(cr), Ok(cp)) = (std::fs::canonicalize(root), std::fs::canonicalize(&path)) {
+            if !cp.starts_with(&cr) {
+                bail!("refusing {rel}: a symlink leads outside the bundle {} (symlink_guard in ~/.config/okf.config.toml)", root.display());
+            }
+        }
+    }
+    std::fs::read_to_string(&path).with_context(|| format!("cannot read {rel} in {}", root.display()))
 }
 
 fn yv_scalar(v: &crate::yaml11::Yv) -> String {

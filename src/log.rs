@@ -49,7 +49,7 @@ pub fn record_none(bundle_root: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn entries(text: &str) -> Vec<(String, String)> {
+pub(crate) fn entries(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut date = String::new();
     for l in text.lines() {

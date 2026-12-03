@@ -1,0 +1,205 @@
+ok thanks looks good
+yes go ahead
+commit and push
+looks great, ship it
+why did that fail?
+check status
+can you run the tests again?
+wait stop for a second
+what time is it right now?
+please clean up the temp files
+try option 2 instead
+revert that last change
+let's pause here and continue tomorrow
+can you summarize what we just did?
+show me the git diff
+nice work, anything else left?
+no that's not what I meant
+just do the first one
+how much disk space is free?
+kill that background process
+make it simpler
+keep going
+did the build pass?
+open the PR
+where did that error come from?
+use python instead of bash
+add a unit test for that
+rename it to something shorter
+why is this so slow?
+continue
+do it
+sounds good, proceed
+hmm, not sure about that
+can you explain that again in simpler words?
+what do you think?
+is it done yet?
+thanks, that's all for today
+go back to the previous version
+undo that
+try again
+that didn't work, same error as before
+please double check your answer
+are you sure about this?
+which one do you recommend?
+ok do both
+let me think about it
+never mind, forget it
+one more thing before we finish
+perfect, exactly what I wanted
+can you make the output shorter next time?
+stop asking and just do it
+what are the next steps?
+give me a quick summary
+how long will this take?
+is there anything I should review?
+push it to a new branch
+squash those commits into one
+run the linter and fix the warnings
+what changed since yesterday?
+show me the last five commits
+delete the branch after merging
+can you format the file?
+what's the difference between the two options?
+I changed my mind, use the second approach
+write a short commit message for this
+restart the server and try once more
+which files did you touch?
+read the error message carefully
+please don't change anything else
+can you print the full output?
+that looks wrong, check the numbers again
+ok, merge it
+wait, don't push yet
+what is taking so long?
+start over from scratch
+I don't understand the last step
+good, now do the same for the other file
+list the files in this folder
+is the server still running?
+tell me when it's finished
+copy that to the clipboard
+save this for later
+can we do this faster?
+how many tests failed?
+skip that one for now
+looks fine to me, carry on
+did you verify it actually works?
+why are there so many warnings?
+show me an example
+remove the debug prints before committing
+please use shorter variable names
+what would you do differently?
+let's take the simplest path
+ok that makes sense, thank you
+can you check if anything is still running in the background?
+hello, are you there?
+good morning, let's pick up where we left off
+I'll be back in ten minutes
+answer in one sentence please
+no more questions, go
+ok cảm ơn
+làm tiếp đi
+được rồi, cứ làm đi
+chạy lại test đi
+commit rồi push giúp mình
+sao lại lỗi vậy?
+dừng lại đã
+tóm tắt lại những gì vừa làm
+không phải ý mình như vậy
+thử lại lần nữa xem
+xong chưa?
+làm cái đầu tiên thôi
+quay lại bản trước đi
+giải thích lại đơn giản hơn được không?
+kiểm tra lại giúp mình
+ổn rồi, tiếp tục nhé
+mình đổi ý rồi, dùng cách thứ hai
+còn gì cần làm nữa không?
+sao chậm thế?
+xoá mấy file tạm đi
+đừng sửa gì thêm nữa
+để mai làm tiếp
+bạn chắc chưa?
+cho mình xem kết quả
+tốt lắm, cảm ơn nhiều
+viết ngắn gọn hơn đi
+ok so here is what I want: first run the tests, then if they pass write a short commit message, push to a new branch and open a pull request; if anything fails just stop and tell me which test failed and why, and please don't try to fix it on your own
+thanks for the summary, that was helpful; before we continue I need to step away for lunch, so please finish what you are doing right now, don't start anything new, and leave me a short note about where you stopped and what you would do next
+I read your answer twice and I still think the second half is wrong; can you go through it again slowly, one step at a time, show me the actual output you got for each step, and tell me honestly where you were guessing instead of checking
+that took much longer than I expected; next time please tell me up front how long something will take, run the slow parts in the background, and give me a short progress update every few minutes instead of staying quiet until the end
+please stop changing files I did not ask you to change; put back everything you touched outside of the one function we talked about, show me the full list of files you modified, and wait for me to say yes before you do anything else
+good job on that one; now do exactly the same thing for the remaining items in the list, one at a time, and after each one show me a one line result so I can tell you to stop early if something looks off
+I am not sure which of the three options is better, so give me a small table with the pros and cons of each, your honest recommendation in one sentence, and what would make you change your mind
+before you commit anything, double check that the tests pass, that there are no leftover debug prints or temporary files, and that the commit message says what changed and why in plain words without mentioning who wrote it
+let's wrap up for today: list what is finished, what is half done, and what we have not started yet, then tell me the first thing we should pick up tomorrow morning so I don't have to read the whole conversation again
+you keep asking me the same question; I already said yes, go ahead with the simple approach, don't add anything extra, don't refactor things around it, and only come back to me when it is done or when you are truly blocked
+the output is too long to read; can you cut it down to the ten most important lines, put the numbers in a small table, and move everything else into a file that I can open later if I need the details
+hmm, I changed my mind again, sorry; forget the last two messages, go back to how it was this morning, and then apply only the small fix we discussed first, nothing more, and show me the diff before you save it
+ok mình hiểu rồi, giờ làm thế này nhé: chạy lại toàn bộ test trước, nếu qua hết thì commit với một câu ngắn gọn rồi push lên nhánh mới, còn nếu có lỗi thì dừng lại và báo cho mình biết lỗi ở đâu, đừng tự sửa
+cảm ơn bạn, phần này ổn rồi; trước khi làm tiếp mình cần nghỉ một chút, bạn cứ hoàn thành việc đang làm, đừng bắt đầu việc mới, rồi ghi lại ngắn gọn bạn dừng ở đâu và bước tiếp theo là gì
+mình đọc lại câu trả lời rồi mà vẫn thấy chưa đúng, bạn kiểm tra lại từng bước một giúp mình, cho mình xem kết quả thật của từng bước, và nói rõ chỗ nào bạn đoán chứ chưa kiểm tra
+kết quả dài quá mình đọc không nổi, bạn rút gọn lại còn mười dòng quan trọng nhất, đưa các con số vào một bảng nhỏ, phần còn lại lưu vào một file để lúc nào cần thì mình mở ra xem
+hôm nay tạm dừng ở đây nhé, bạn liệt kê giúp mình cái gì đã xong, cái gì đang làm dở, cái gì chưa bắt đầu, rồi cho mình biết sáng mai nên làm việc gì đầu tiên
+sure, that works for me
+go on, I'm listening
+can you repeat the last part?
+that's enough for now
+I need a minute to read this
+sorry, wrong window, ignore that
+fine, do it your way
+how confident are you in that?
+what happened to the earlier result?
+put it back the way it was
+almost there, one small tweak
+that is not the file I meant
+ok now run it for real
+did anything break?
+what else do you need from me?
+leave it as it is
+show me the first twenty lines
+why did you stop?
+can you do it without asking me each time?
+I think we are done here
+tell me the short version
+is that the final answer?
+let's not do that after all
+make a backup before you touch it
+which step are we on now?
+compare the two results side by side
+please wait until I say go
+that number looks too high
+try a different approach this time
+you missed one, look again
+count how many there are
+thanks, see you tomorrow
+hãy làm lại từ đầu
+cho mình xem lại lần nữa
+đúng rồi, cứ thế mà làm
+chưa đúng, sửa lại đi
+bạn đang làm gì vậy?
+chờ mình một chút
+tại sao lại dừng?
+ngắn gọn thôi nhé
+làm xong thì báo mình
+mình không hiểu ý bạn
+cái này có ổn không?
+bỏ cái đó đi, không cần nữa
+lưu lại rồi làm việc khác
+bao lâu nữa thì xong?
+còn lỗi nào nữa không?
+cảm ơn, hẹn mai nhé
+so far so good, but before you go further I want you to stop and tell me in two or three sentences what you think the goal is, because the last few steps looked like you were solving a different problem from the one I asked about
+I have a meeting in five minutes, so do only the quick things now, leave anything that needs my answer for later, and when I come back give me a list of the questions you saved up so I can answer them all at once
+this is the third time the same thing went wrong; instead of trying yet another small change, step back, write down what you know for sure and what you only assume, and then tell me which single check would tell us the most
+please be more careful with the numbers: the total you gave me earlier does not match the parts, so add them up again, show me each part on its own line, and say clearly which ones you measured and which ones you estimated
+I like the second version better than the first, but it is still too long; cut the middle section in half, keep the opening as it is, and end with one plain sentence that says what I should do next
+don't apologise, just fix it; and next time something like this happens, tell me right away in one line instead of hiding it at the bottom of a long message where I will probably never see it
+we have been going back and forth on this for an hour, so let's make a decision now: pick the option you would choose if it were your own money and your own time, tell me why in one sentence, and then start
+ok mình xem rồi, nhìn chung là được, nhưng trước khi làm tiếp bạn nói lại ngắn gọn cho mình mục tiêu là gì, vì mấy bước vừa rồi trông như bạn đang giải một bài khác với bài mình hỏi
+mình sắp có việc phải đi, bạn làm những việc nhanh trước, việc nào cần hỏi mình thì để lại, lúc mình quay lại bạn đưa danh sách câu hỏi để mình trả lời một lượt
+đây là lần thứ ba bị sai y như cũ rồi, đừng thử sửa lặt vặt nữa, bạn dừng lại ghi ra những gì chắc chắn và những gì mới chỉ đoán, rồi cho mình biết nên kiểm tra cái gì trước
+mấy con số bạn đưa lúc nãy cộng lại không khớp, bạn tính lại giúp mình, ghi từng phần trên một dòng, và nói rõ số nào bạn đo được còn số nào bạn chỉ ước lượng
+mình thích bản thứ hai hơn nhưng vẫn còn dài, bạn cắt bớt phần giữa đi một nửa, giữ nguyên phần mở đầu, và kết thúc bằng một câu đơn giản nói mình cần làm gì tiếp
+không cần xin lỗi đâu, sửa là được, lần sau có chuyện như vậy thì báo mình ngay bằng một dòng, đừng để ở cuối một tin nhắn dài vì mình sẽ không đọc tới
+mình với bạn bàn qua bàn lại cả tiếng rồi, giờ quyết luôn nhé, bạn chọn phương án mà bạn sẽ chọn nếu là việc của bạn, nói lý do trong một câu rồi bắt đầu làm

@@ -415,6 +415,215 @@ pub fn extract_name_alts(q: &str) -> Vec<String> {
         .collect()
 }
 
+/// Weight of a word marked with a bare `^` in `okf find --query`.
+pub const QUERY_BOOST: f32 = 2.5;
+/// Largest weight `word^N` accepts.
+pub const QUERY_WEIGHT_MAX: f32 = 100.0;
+
+/// A parsed `okf find --query` string. A plain `okf find words` never builds one from
+/// its syntax: `QuerySpec::plain` has no weight and no filter, and scores as before.
+///
+/// Syntax, one item per whitespace-separated word or quoted phrase:
+/// `word` ranks; `word^3` counts 3 times as much (`word^` uses `QUERY_BOOST`);
+/// `+word` a hit must hold; `-word` a hit must not hold; `"a b"` a hit must hold
+/// literally; `-"a b"` a hit must not hold literally.
+#[derive(Clone, Debug, Default)]
+pub struct QuerySpec {
+    /// The words that rank, without the syntax: what the scorer, the snippets and the
+    /// unmatched-word line read.
+    pub text: String,
+    /// Stemmed token to weight; a token not listed weighs 1.0.
+    weights: FxHashMap<String, f32>,
+    /// Each group is the tokens of one word piece: a hit must hold every group.
+    must: Vec<Vec<String>>,
+    /// Each excluded word is its pieces: a hit that holds every piece of one is dropped.
+    must_not: Vec<Vec<Vec<String>>>,
+    /// Lowercased phrases the hit's text must hold.
+    phrases: Vec<String>,
+    /// Lowercased phrases the hit's text must not hold.
+    not_phrases: Vec<String>,
+    /// The filters as written (`+pkce`, `-jwt`, `"a b"`), for messages.
+    pub filters: Vec<String>,
+}
+
+/// True when an entry holds the word piece these tokens came from: a single token must be
+/// there; a compound (`task-lifecycle`) is there as its joined form or as all of its parts.
+fn holds(toks: &[String], has: &impl Fn(&str) -> bool) -> bool {
+    match toks {
+        [] => false,
+        [t] => has(t),
+        _ => {
+            let joined = toks.iter().max_by_key(|t| t.chars().count()).expect("not empty");
+            has(joined) || toks.iter().filter(|t| *t != joined).all(|t| has(t))
+        }
+    }
+}
+
+/// The token groups of a word, one per piece the tokenizer splits it into (`a.b` is 2 pieces).
+fn word_groups(tok: &Tokenizer, word: &str) -> Vec<Vec<String>> {
+    word.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .map(|piece| tok.query_terms(piece))
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+fn raw_holds(raw: &str, folded: &mut Option<String>, p: &str) -> bool {
+    if raw.contains(p) {
+        return true;
+    }
+    if raw.is_ascii() || !p.is_ascii() {
+        return false;
+    }
+    folded.get_or_insert_with(|| fold_diacritics(raw)).contains(p)
+}
+
+impl QuerySpec {
+    /// A query with no syntax: the words as given.
+    pub fn plain(q: &str) -> Self {
+        QuerySpec { text: q.to_string(), ..Default::default() }
+    }
+
+    /// Parse the `--query` syntax. An error names the item and how to write it.
+    pub fn parse(tok: &Tokenizer, input: &str) -> Result<Self, String> {
+        let cs: Vec<char> = input.chars().collect();
+        let mut spec = QuerySpec::default();
+        let mut words: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            let mut sign = None;
+            if (cs[i] == '+' || cs[i] == '-') && i + 1 < cs.len() && !cs[i + 1].is_whitespace() {
+                sign = Some(cs[i]);
+                i += 1;
+            }
+            let quoted = cs[i] == '"';
+            let mut body = String::new();
+            let mut weight: Option<f32> = None;
+            let mut tail = String::new();
+            if quoted {
+                let Some(close) = (i + 1..cs.len()).find(|&j| cs[j] == '"') else {
+                    return Err(format!("the phrase that starts at {:?} has no closing quote", cs[i..].iter().collect::<String>()));
+                };
+                body = cs[i + 1..close].iter().collect::<String>().trim().to_string();
+                i = close + 1;
+                while i < cs.len() && !cs[i].is_whitespace() {
+                    tail.push(cs[i]);
+                    i += 1;
+                }
+                if body.is_empty() {
+                    return Err("an empty phrase \"\" matches nothing: put words between the quotes".to_string());
+                }
+            } else {
+                while i < cs.len() && !cs[i].is_whitespace() {
+                    body.push(cs[i]);
+                    i += 1;
+                }
+                // A caret after the first character starts a weight; a leading one is a grep anchor.
+                if let Some(p) = body.char_indices().skip(1).filter(|(_, c)| *c == '^').map(|(p, _)| p).last() {
+                    tail = body[p..].to_string();
+                    body.truncate(p);
+                }
+            }
+            let shown = if quoted { format!("\"{body}\"") } else { body.clone() };
+            if !tail.is_empty() {
+                let Some(num) = tail.strip_prefix('^') else {
+                    return Err(format!("unexpected {tail:?} after {shown}: put a space after the closing quote, or write {shown}^3 for a weight"));
+                };
+                let w = if num.is_empty() {
+                    QUERY_BOOST
+                } else {
+                    num.parse::<f32>().map_err(|_| format!("bad weight {tail:?} on {shown}: write a number, such as {shown}^3"))?
+                };
+                if !w.is_finite() || w <= 0.0 || w > QUERY_WEIGHT_MAX {
+                    return Err(format!("bad weight {tail:?} on {shown}: a weight is above 0 and at most {QUERY_WEIGHT_MAX}"));
+                }
+                weight = Some(w);
+            }
+            let groups = word_groups(tok, &body);
+            if sign == Some('-') {
+                if weight.is_some() {
+                    return Err(format!("-{shown} is excluded, so its weight {tail:?} has no effect: remove one of the two"));
+                }
+                if quoted {
+                    spec.not_phrases.push(body.to_lowercase());
+                } else if groups.is_empty() {
+                    return Err(format!("-{shown} has no searchable word (too short, or a common word)"));
+                } else {
+                    spec.must_not.push(groups);
+                }
+                spec.filters.push(format!("-{shown}"));
+                continue;
+            }
+            if groups.is_empty() {
+                if sign == Some('+') || quoted {
+                    return Err(format!("{}{shown} has no searchable word (too short, or a common word)", if sign.is_some() { "+" } else { "" }));
+                }
+                words.push(body);
+                continue;
+            }
+            if let Some(w) = weight {
+                for t in groups.iter().flatten() {
+                    let e = spec.weights.entry(t.clone()).or_insert(w);
+                    *e = e.max(w);
+                }
+            }
+            if quoted {
+                // The phrase is checked on the text; its words gate which entries are read.
+                spec.phrases.push(body.to_lowercase());
+                spec.must.extend(groups);
+                spec.filters.push(shown);
+            } else if sign == Some('+') {
+                spec.must.extend(groups);
+                spec.filters.push(format!("+{shown}"));
+            }
+            words.push(body);
+        }
+        spec.text = words.join(" ");
+        if tok.query_terms(&spec.text).is_empty() {
+            return Err("the query has no word to rank by: add a word without a leading -".to_string());
+        }
+        Ok(spec)
+    }
+
+    pub fn has_filters(&self) -> bool {
+        !(self.must.is_empty() && self.must_not.is_empty() && self.phrases.is_empty() && self.not_phrases.is_empty())
+    }
+
+    /// The weight of a query term.
+    pub fn weight(&self, term: &str) -> f32 {
+        if self.weights.is_empty() { 1.0 } else { self.weights.get(term).copied().unwrap_or(1.0) }
+    }
+
+    /// Every token a term filter reads, without duplicates.
+    pub fn filter_tokens(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.must.iter().flatten().chain(self.must_not.iter().flatten().flatten()).map(String::as_str).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The `+word` and `-word` filters (and the words of a required phrase) on one entry;
+    /// `has` says if the entry holds a token.
+    pub fn passes_terms(&self, has: impl Fn(&str) -> bool) -> bool {
+        self.must.iter().all(|g| holds(g, &has)) && !self.must_not.iter().any(|w| w.iter().all(|g| holds(g, &has)))
+    }
+
+    /// True when a filter reads the entry's text (a phrase).
+    pub fn needs_raw(&self) -> bool {
+        !(self.phrases.is_empty() && self.not_phrases.is_empty())
+    }
+
+    /// The phrase filters on an entry's lowercased text. An ASCII phrase also matches text
+    /// with diacritics, as the phrase boost does.
+    pub fn passes_raw(&self, raw: &str) -> bool {
+        let mut folded: Option<String> = None;
+        self.phrases.iter().all(|p| raw_holds(raw, &mut folded, p)) && !self.not_phrases.iter().any(|p| raw_holds(raw, &mut folded, p))
+    }
+}
+
 pub fn snippet_with_tok(tok: &Tokenizer, d: &Doc, s: Option<&Section>, q: &str, max: usize) -> String {
     let terms = tok.query_terms(q);
     let text = match s {
@@ -572,7 +781,21 @@ impl Index {
         self.tok.query_terms(q)
     }
 
+    /// The query words that no indexed entry holds (see `unmatched_words`).
+    pub fn unmatched_words(&self, q: &str) -> Vec<String> {
+        unmatched_words(&self.tok, q, |t| self.df.get(t).is_some_and(|n| *n > 0))
+    }
+
     pub fn search(&self, b: &Bundle, q: &str, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_spec(b, &QuerySpec::plain(q), limit, per_file)
+    }
+
+    /// `search` for a parsed `--query`: a term's weight multiplies its IDF (in the score and
+    /// in the coverage factor), and an entry that fails a filter is not a hit. A plain spec
+    /// (weight 1.0, no filter) gives the same floats as before.
+    pub fn search_spec(&self, b: &Bundle, spec: &QuerySpec, limit: usize, per_file: usize) -> Vec<Hit> {
+        let q = spec.text.as_str();
+        let filtered = spec.has_filters();
         let terms = self.query_terms(q);
         if terms.is_empty() {
             return vec![];
@@ -582,7 +805,7 @@ impl Index {
             .iter()
             .map(|t| {
                 let df = *self.df.get(t).unwrap_or(&0) as f32;
-                ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+                ((n - df + 0.5) / (df + 0.5) + 1.0).ln() * spec.weight(t)
             })
             .collect();
         let idf_sum: f32 = idf.iter().sum::<f32>().max(1e-6);
@@ -626,6 +849,9 @@ impl Index {
                 }
             }
             if matched == 0 {
+                continue;
+            }
+            if filtered && !(spec.passes_terms(|t| e.tf.contains_key(t)) && spec.passes_raw(&e.raw)) {
                 continue;
             }
             // Reward covering the query, not repeating one word of it.
@@ -700,6 +926,75 @@ impl Index {
     }
 }
 
+/// How deep the primary ranking is read when a context query is fused with it. The first
+/// `limit * 2` hits rank as before; the rest only tell where a context hit stands for the
+/// primary query, so a section that matches both is not scored as a context-only hit.
+pub const CONTEXT_POOL: usize = 200;
+
+/// Reciprocal-rank fusion of a primary ranking (weight 1.0, its first `limit * 2` hits) with a
+/// context ranking (weight 0.45). A context hit that the primary query ranks deeper than that
+/// also gets its primary share.
+pub fn fuse_context(deep: Vec<Hit>, secondary: Vec<Hit>, limit: usize, per_file: usize) -> Vec<Hit> {
+    if secondary.is_empty() {
+        return deep.into_iter().take(limit).collect();
+    }
+    let head = limit * 2;
+    let mut fused: FxHashMap<(usize, usize), f32> = FxHashMap::default();
+    for (rank, h) in deep.iter().take(head).enumerate() {
+        *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
+    }
+    for (rank, h) in secondary.iter().enumerate() {
+        *fused.entry((h.doc, h.sec)).or_insert(0.0) += 0.45 / (10.0 + rank as f32);
+    }
+    for (rank, h) in deep.iter().enumerate().skip(head) {
+        if secondary.iter().any(|s| s.doc == h.doc && s.sec == h.sec) {
+            *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
+        }
+    }
+    let mut file_best: FxHashMap<usize, f32> = FxHashMap::default();
+    for ((d, _), s) in &fused {
+        let e = file_best.entry(*d).or_insert(0.0);
+        *e = e.max(*s);
+    }
+    let mut v: Vec<Hit> = fused.into_iter().map(|((doc, sec), score)| Hit { doc, sec, score }).collect();
+    v.sort_by(|a, c| {
+        file_best[&c.doc].partial_cmp(&file_best[&a.doc]).unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.doc.cmp(&c.doc))
+            .then(c.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut per: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut out = Vec::new();
+    for h in v {
+        let cnt = per.entry(h.doc).or_insert(0);
+        if *cnt >= per_file {
+            continue;
+        }
+        *cnt += 1;
+        out.push(h);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// The words of a query that the bundle holds nowhere: every token of the word is absent
+/// (`has` says whether a token is in the index). A word with no token (a stopword) is not listed.
+pub fn unmatched_words(tok: &Tokenizer, q: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in q.split(|c: char| c.is_whitespace() || c == '|') {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if w.is_empty() || out.iter().any(|o| o.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        let toks = tok.query_terms(w);
+        if !toks.is_empty() && toks.iter().all(|t| !has(t)) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
 impl Index {
     /// Several phrasings in one call: each query is ranked on its own, then the
     /// rankings are fused by reciprocal rank, so a section found by more phrasings,
@@ -751,43 +1046,9 @@ impl Index {
         if self.query_terms(q).len() > 3 {
             return self.search(b, q, limit, per_file);
         }
-        let primary = self.search(b, q, limit * 2, per_file);
+        let deep = self.search(b, q, (limit * 2).max(CONTEXT_POOL), per_file);
         let secondary = self.search(b, c, limit * 2, per_file);
-        if secondary.is_empty() {
-            return primary.into_iter().take(limit).collect();
-        }
-        let mut fused: FxHashMap<(usize, usize), f32> = FxHashMap::default();
-        for (rank, h) in primary.iter().enumerate() {
-            *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
-        }
-        for (rank, h) in secondary.iter().enumerate() {
-            *fused.entry((h.doc, h.sec)).or_insert(0.0) += 0.45 / (10.0 + rank as f32);
-        }
-        let mut file_best: FxHashMap<usize, f32> = FxHashMap::default();
-        for ((d, _), s) in &fused {
-            let e = file_best.entry(*d).or_insert(0.0);
-            *e = e.max(*s);
-        }
-        let mut v: Vec<Hit> = fused.into_iter().map(|((doc, sec), score)| Hit { doc, sec, score }).collect();
-        v.sort_by(|a, c| {
-            file_best[&c.doc].partial_cmp(&file_best[&a.doc]).unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.doc.cmp(&c.doc))
-                .then(c.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        let mut per: FxHashMap<usize, usize> = FxHashMap::default();
-        let mut out = Vec::new();
-        for h in v {
-            let cnt = per.entry(h.doc).or_insert(0);
-            if *cnt >= per_file {
-                continue;
-            }
-            *cnt += 1;
-            out.push(h);
-            if out.len() >= limit {
-                break;
-            }
-        }
-        out
+        fuse_context(deep, secondary, limit, per_file)
     }
 
     /// Decisions and architecture concepts linked to the top hits but not among them:

@@ -1,0 +1,14 @@
+{
+  "name": "okf",
+  "owner": {
+    "name": "samhvw8",
+    "url": "https://github.com/samhvw8"
+  },
+  "plugins": [
+    {
+      "name": "okf",
+      "source": "./",
+      "description": "The okf skill and hooks for OKF knowledge bundles. Needs the okf binary on PATH."
+    }
+  ]
+}
