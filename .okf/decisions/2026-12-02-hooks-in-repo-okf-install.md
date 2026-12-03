@@ -46,6 +46,7 @@ A test (`every_shipped_hook_command_is_a_real_okf_hook`) checks that every comma
 - **Ownership.** okf runs the owner's command for anything the owner manages (ccp items, Claude Code plugins). It writes only files and folders of its own, each from the copy built into the binary, so they match its version.
 - **Its own mark.** A file okf writes starts with `// Installed by okf install`; a folder holds `.okf-install`. A target without the mark, or a symlink, is reported as `NOT OURS`, left as it is, and makes the run exit 1. `--force` replaces it.
 - **The profile.** With ccp, the profile is the one `ccp which` names, because `--link .` fails in a shell with no active profile.
+- **What ccp already has.** `ccp install` refuses an item its hub holds. So okf reads the ccp folder (it never writes there): an item that comes from this repo gets `ccp source update samhvw8/okf`, and `ccp link <profile> <item>` when the profile lacks it; only a missing item goes to `ccp install`. A hub item with the same name from another place is left as it is and reported. `okf uninstall` runs `ccp unlink <profile> <item>` for the linked items. Found on the first real install (2026-12-03): 0.3.0 failed on a machine that had the skill, and its unlink command lacked the profile.
 - **Harness names.** `--harness` takes `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi` and `agy`. `ccp` is Claude Code through ccp only: without ccp it is skipped, not replaced by the plugin.
 - **The binary.** `okf install` does not install okf itself. `install.sh` and mise do that.
 

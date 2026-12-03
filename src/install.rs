@@ -110,16 +110,41 @@ fn plan(o: &Opts, home: &Path) -> (Vec<Step>, Vec<String>) {
             if !o.no_stop {
                 items.push("hooks/okf-stop");
             }
-            let mut args: Vec<String> = if o.uninstall { vec!["unlink".to_string()] } else { vec!["install".to_string(), REPO.to_string()] };
-            if o.uninstall {
-                // ccp unlinks one item at a time; the plan lists each command.
-                for it in &items {
-                    steps.push(Step::Run { harness: "claude (ccp)", what: format!("unlink {it} from the active profile"), program: "ccp".into(), args: vec!["unlink".into(), it.to_string()] });
+            // What ccp already has is read, never written: ccp install refuses an item its hub
+            // holds, so such an item is updated and linked, and only a missing one is installed.
+            let profile = ccp_profile();
+            let root = home.join(".ccp");
+            let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+            let (mut missing, mut to_link, mut have) = (Vec::new(), Vec::new(), false);
+            for it in &items {
+                let hub = root.join("hub").join(it);
+                let linked = root.join("profiles").join(&profile).join(it);
+                if o.uninstall {
+                    if there(&linked) {
+                        steps.push(Step::Run { harness: "claude (ccp)", what: format!("unlink {it} from profile {profile}"), program: "ccp".into(), args: vec!["unlink".into(), profile.clone(), it.to_string()] });
+                    }
+                } else if !there(&hub) {
+                    missing.push(it.to_string());
+                } else if std::fs::read_link(&hub).is_ok_and(|t| t.to_string_lossy().contains(&REPO.replace('/', "--"))) {
+                    have = true;
+                    if !there(&linked) {
+                        to_link.push(it.to_string());
+                    }
+                } else {
+                    skipped.push(format!("ccp: the hub item {it} exists and does not come from {REPO}; it is left as it is"));
                 }
-            } else {
-                args.extend(items.iter().map(|s| s.to_string()));
-                args.extend(["--link".to_string(), ccp_profile()]);
-                steps.push(Step::Run { harness: "claude (ccp)", what: "the skill and the hooks as ccp items, linked to the active profile; ccp mirrors the skill to its other harnesses".into(), program: "ccp".into(), args });
+            }
+            if have {
+                steps.push(Step::Run { harness: "claude (ccp)", what: "update the okf items ccp already has".into(), program: "ccp".into(), args: vec!["source".into(), "update".into(), REPO.into()] });
+            }
+            if !missing.is_empty() {
+                let mut args = vec!["install".to_string(), REPO.to_string()];
+                args.extend(missing);
+                args.extend(["--link".to_string(), profile.clone()]);
+                steps.push(Step::Run { harness: "claude (ccp)", what: "the skill and the hooks as ccp items, linked to the profile; ccp mirrors the skill to its other harnesses".into(), program: "ccp".into(), args });
+            }
+            for it in to_link {
+                steps.push(Step::Run { harness: "claude (ccp)", what: format!("link {it} to profile {profile}"), program: "ccp".into(), args: vec!["link".into(), profile.clone(), it] });
             }
         } else if on_path("claude").is_some() {
             if o.uninstall {

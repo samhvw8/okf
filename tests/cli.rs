@@ -2099,3 +2099,27 @@ fn stale_with_git_uses_commit_times_and_uncommitted_edits() {
     let out = text(&run(&["stale"]));
     assert!(out.contains("0 concept(s) older than their code, 2 changed file(s) no concept names") && out.contains("  src/other.rs\n") && out.contains("  src/new.rs\n"), "{out}");
 }
+
+#[test]
+fn install_with_ccp_updates_and_links_what_ccp_already_has() {
+    use std::os::unix::fs::symlink;
+    let (d, run) = install_sandbox(true);
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let ccp = d.path.join(".ccp");
+    for dir in ["sources/samhvw8--okf/skills/okf", "sources/samhvw8--okf/hooks/okf", "hub/skills", "hub/hooks/okf-stop", "profiles/work/skills"] {
+        std::fs::create_dir_all(ccp.join(dir)).unwrap();
+    }
+    // The skill: in the hub from this repo, and linked. hooks/okf: in the hub, not linked.
+    // hooks/okf-stop: a hub item of the user's own with the same name.
+    symlink("../../sources/samhvw8--okf/skills/okf", ccp.join("hub/skills/okf")).unwrap();
+    symlink("../../sources/samhvw8--okf/hooks/okf", ccp.join("hub/hooks/okf")).unwrap();
+    symlink("../../../hub/skills/okf", ccp.join("profiles/work/skills/okf")).unwrap();
+    let o = run(&["install", "--yes", "--harness", "ccp"]);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert_eq!(std::fs::read_to_string(d.path.join("calls.log")).unwrap(), "ccp source update samhvw8/okf\nccp link work hooks/okf\n", "{t}");
+    assert!(t.contains("skipped       ccp: the hub item hooks/okf-stop exists and does not come from samhvw8/okf"), "{t}");
+    // Uninstall names the profile, and only what is linked.
+    let u = text(&run(&["uninstall", "--harness", "ccp"]));
+    assert!(u.contains("ccp unlink work skills/okf") && !u.contains("hooks/okf"), "{u}");
+}

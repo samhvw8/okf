@@ -3,6 +3,7 @@
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
 ## 2026-12-03
+* 07:48 **Fix**: okf install with ccp: an item ccp already has is updated and linked, not installed again (0.3.0 failed there); okf uninstall names the profile for ccp unlink; version 0.3.1 — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
 * 07:30 **Addition**: The skill takes /okf setup, update, init, stale, changed and validate (skills/okf/reference/commands.md); the session-start text names okf changed and okf stale; the README has a quick start and a prompt to give an agent; version 0.3.0 — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
 * 06:52 **Addition**: okf install also covers Codex (the same plugin, through codex plugin) and pi (an extension file and the skill); --harness takes ccp as a name — [hooks and install decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md)
 * 06:52 **Addition**: okf stale lists code that changed after the knowledge that describes it: every file of the folder that holds .okf/, .gitignore followed, times from git commits; --check exits 1, --files prints the files read — [stale decision](/decisions/2026-12-03-okf-stale.md), [getting started](/getting-started.md)
