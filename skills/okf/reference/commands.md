@@ -40,7 +40,7 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 
 ## Stale
 
-1. Run `okf stale`. It lists each concept that is older than code it names, and the changed files no concept names.
+1. Run `okf stale`. It lists each concept that is older than code it names, and the changed files no concept names. Each file is `added`, `changed` or `deleted` since that knowledge. For a `deleted` file, remove or correct what the concept says about it, and its `resource:` or `covers:`.
 2. For each concept in the list: read the newer files, update the concept, and keep its `covers:` or `resource:` right.
 3. For each file no concept names: find the concept that describes it and update that concept. Add the file to its `covers:` globs, so the next run compares the file with that concept. A file that needs a new concept gets one (`okf guide produce`).
 4. Add a log entry: `okf log add --type Update "<what changed>"`.

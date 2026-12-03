@@ -5,6 +5,11 @@
 //! globs or a resource: path. A file a concept names is compared with that concept; any
 //! other file is compared with the newest change of the whole bundle. The time of a file is
 //! its last commit when git tracks it and it has no uncommitted edit, else its mtime.
+//!
+//! Each file in the report is added, changed or deleted, compared with the state at the time
+//! of the knowledge. git's history gives this for a tracked file. For a file git has no
+//! history of, the file's creation time gives added or changed. A deleted file is found only
+//! with git: from a commit that removed it, or as a tracked file that is missing.
 
 use crate::bundle::{LoadOpts, load_with};
 use anyhow::{Result, bail};
@@ -16,11 +21,39 @@ use std::path::{Component, Path, PathBuf};
 /// Files listed under one concept or under "no concept" before "+N more".
 const MAX_SHOWN: usize = 12;
 
+/// What happened to a file after the knowledge it is compared with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// The file was not there at the time of the knowledge.
+    Added,
+    Changed,
+    /// The file was there at the time of the knowledge, and is not there now.
+    Deleted,
+}
+
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Added => "added",
+            Kind::Changed => "changed",
+            Kind::Deleted => "deleted",
+        }
+    }
+}
+
+pub struct Change {
+    pub path: String,
+    pub time: i64,
+    pub kind: Kind,
+    /// A git submodule: one entry, changed when a commit moves its pointer.
+    pub submodule: bool,
+}
+
 pub struct StaleConcept {
     pub concept: String,
     pub time: i64,
     /// Newest first.
-    pub files: Vec<(String, i64)>,
+    pub files: Vec<Change>,
 }
 
 pub struct Report {
@@ -33,8 +66,9 @@ pub struct Report {
     /// The time of the last okf log --none record, when there is one.
     pub reviewed: Option<i64>,
     pub concepts: Vec<StaleConcept>,
-    pub unowned: Vec<(String, i64)>,
-    /// (concept, resource) for a resource: path that is no longer there.
+    pub unowned: Vec<Change>,
+    /// (concept, resource) for a resource: path that is not there, and that git does not
+    /// show as deleted after the concept.
     pub gone: Vec<(String, String)>,
 }
 
@@ -51,34 +85,56 @@ fn mtime(p: &Path) -> Option<i64> {
     Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
+/// The creation time of a file, where the file system records one.
+fn born(p: &Path) -> Option<i64> {
+    let m = std::fs::metadata(p).ok()?.created().ok()?;
+    Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+/// A folder below the project that holds a bundle of its own, on the way to the file.
+fn in_nested_bundle(project: &Path, rel: &str, seen: &mut HashMap<PathBuf, bool>) -> bool {
+    let mut dir = Path::new(rel).parent();
+    while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        if *seen.entry(d.to_path_buf()).or_insert_with(|| project.join(d).join(".okf").is_dir()) {
+            return true;
+        }
+        dir = d.parent();
+    }
+    false
+}
+
 /// Every file of the project folder that .gitignore does not exclude, as (path relative to
 /// the folder, mtime). Left out: .git, any .okf bundle, and a folder with a bundle of its own.
 /// In a git work tree the list is git's own (tracked files, and untracked files git does not
 /// ignore). Elsewhere it is a walk that reads the .gitignore files inside the folder.
-fn project_files(project: &Path) -> Vec<(String, i64)> {
+/// The second value names the entries that are git submodules: git lists a submodule as one
+/// entry, and the files inside it belong to the other repository.
+fn project_files(project: &Path) -> (Vec<(String, i64)>, HashSet<String>) {
+    let mut subs = HashSet::new();
     if let Some(listed) = git_files(project) {
         let mut nested: HashMap<PathBuf, bool> = HashMap::new();
         let mut out = Vec::new();
-        'file: for rel in listed {
+        for rel in listed {
             if rel.split('/').any(|p| p == ".okf" || p == ".okfcache") {
                 continue;
             }
             // A folder below the project with a bundle of its own belongs to that bundle.
-            let mut dir = Path::new(&rel).parent();
-            while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
-                if *nested.entry(d.to_path_buf()).or_insert_with(|| project.join(d).join(".okf").is_dir()) {
-                    continue 'file;
-                }
-                dir = d.parent();
+            if in_nested_bundle(project, &rel, &mut nested) {
+                continue;
             }
             let p = project.join(&rel);
-            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            if m.is_file() {
                 if let Some(t) = mtime(&p) {
                     out.push((rel, t));
                 }
+            } else if m.is_dir() && !rel.ends_with('/') {
+                // A tracked folder is a submodule. An untracked repository ends with a slash.
+                subs.insert(rel.clone());
+                out.push((rel, 0));
             }
         }
-        return out;
+        return (out, subs);
     }
     let root = project.to_path_buf();
     let walker = ignore::WalkBuilder::new(project)
@@ -113,7 +169,7 @@ fn project_files(project: &Path) -> Vec<(String, i64)> {
         let Some(t) = mtime(e.path()) else { continue };
         out.push((rel.to_string_lossy().replace('\\', "/"), t));
     }
-    out
+    (out, subs)
 }
 
 /// git's list of the files under the folder: tracked, and untracked but not ignored.
@@ -136,17 +192,32 @@ fn git_lines(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
 }
 
-/// The last commit time of each wanted file git tracks and that has no uncommitted edit.
+/// What git knows about the folder.
+#[derive(Default)]
+struct Git {
+    /// The last commit time of each wanted file git tracks and that has no uncommitted edit.
+    times: HashMap<String, i64>,
+    tracked: HashSet<String>,
+    /// Each path that differs from HEAD, with git's status letter (A, M, D, T).
+    dirty: HashMap<String, char>,
+}
+
+/// A status line of git: a letter, a tab, a path.
+fn status_line(line: &str) -> Option<(char, &str)> {
+    let (s, path) = line.split_once('\t')?;
+    Some((s.chars().next()?, path))
+}
+
 /// The log is read newest first and stopped when every wanted file has a time. None when
 /// the folder is not in a git work tree with a commit.
-fn commit_times(project: &Path, want: &HashSet<&str>) -> Option<HashMap<String, i64>> {
+fn git_state(project: &Path, want: &HashSet<&str>) -> Option<Git> {
     use std::process::{Command, Stdio};
     let tracked: HashSet<String> = git_lines(project, &["ls-files"])?.into_iter().collect();
-    let dirty: HashSet<String> = git_lines(project, &["diff", "--name-only", "--no-renames", "--relative", "HEAD", "--", "."])?.into_iter().collect();
-    let mut left: HashSet<&str> = want.iter().copied().filter(|f| tracked.contains(*f) && !dirty.contains(*f)).collect();
+    let dirty: HashMap<String, char> = git_lines(project, &["diff", "--name-status", "--no-renames", "--relative", "HEAD", "--", "."])?.iter().filter_map(|l| status_line(l).map(|(s, p)| (p.to_string(), s))).collect();
+    let mut left: HashSet<&str> = want.iter().copied().filter(|f| tracked.contains(*f) && !dirty.contains_key(*f)).collect();
     let mut times = HashMap::new();
     if left.is_empty() {
-        return Some(times);
+        return Some(Git { times, tracked, dirty });
     }
     let mut child = Command::new("git")
         .arg("-C")
@@ -171,7 +242,37 @@ fn commit_times(project: &Path, want: &HashSet<&str>) -> Option<HashMap<String, 
     }
     let _ = child.kill();
     let _ = child.wait();
-    Some(times)
+    Some(Git { times, tracked, dirty })
+}
+
+/// Each commit after the given time that added or removed a file: path to (commit time,
+/// true for added). Empty without git.
+fn git_events(project: &Path, since: i64) -> HashMap<String, Vec<(i64, bool)>> {
+    let since = format!("--since={}", since.max(1) - 1);
+    let mut out: HashMap<String, Vec<(i64, bool)>> = HashMap::new();
+    let Some(lines) = git_lines(project, &["log", &since, "--diff-filter=AD", "--format=%x01%ct", "--name-status", "--no-renames", "--relative", "--", "."]) else { return out };
+    let mut ts = 0i64;
+    for line in &lines {
+        if let Some(t) = line.strip_prefix('\u{1}') {
+            ts = t.trim().parse().unwrap_or(0);
+        } else if let Some((s, path)) = status_line(line) {
+            out.entry(path.to_string()).or_default().push((ts, s == 'A'));
+        }
+    }
+    out
+}
+
+/// The time of the nearest folder above a path that is still there: a folder's time moves
+/// when an entry leaves it, so it is the best time for a deletion git has not committed.
+fn folder_time(project: &Path, rel: &str) -> i64 {
+    let mut dir = Path::new(rel).parent();
+    while let Some(d) = dir {
+        if let Some(t) = mtime(&project.join(d)) {
+            return t;
+        }
+        dir = d.parent();
+    }
+    0
 }
 
 /// The resource: values in a concept's frontmatter (top level or nested).
@@ -212,8 +313,9 @@ enum Claim {
     /// With a trailing slash.
     Dir(String),
     Glob(String),
-    /// A relative path that is in neither the code folder nor the bundle.
-    Gone,
+    /// A relative path that is in neither the code folder nor the bundle, with the places
+    /// in the code folder where it could have been.
+    Gone(Vec<String>),
     /// Not code of this project: a URL, a scheme (git:, process:, human:), another
     /// concept of the bundle, or a path outside the project folder.
     NotLocal,
@@ -269,7 +371,7 @@ fn claim(raw: &str, project: &Path, concept_dir: &str) -> Claim {
     if project.join(".okf").join(raw).exists() {
         return Claim::NotLocal;
     }
-    Claim::Gone
+    Claim::Gone(cands.into_iter().filter(|c| !in_bundle(c)).collect())
 }
 
 pub fn check(root: &Path, label: &str) -> Result<Report> {
@@ -283,11 +385,14 @@ pub fn check(root: &Path, label: &str) -> Result<Report> {
     let upkeep = crate::hook::parse_upkeep_config(root);
     let filter = crate::hook::CodeFilter::new(&upkeep.ignore)?;
 
-    let code: Vec<(String, i64)> = project_files(&project).into_iter().filter(|(f, _)| !filter.skips(f)).collect();
+    let (listed, subs) = project_files(&project);
+    let code: Vec<(String, i64)> = listed.into_iter().filter(|(f, _)| !filter.skips(f)).collect();
     let docs: Vec<(String, i64)> = bundle.docs.iter().filter_map(|d| { let rel = format!(".okf/{}", d.rel); mtime(&project.join(&rel)).map(|t| (rel, t)) }).collect();
     let want: HashSet<&str> = code.iter().chain(docs.iter()).map(|(f, _)| f.as_str()).collect();
-    let commits = commit_times(&project, &want).unwrap_or_default();
-    let time = |f: &str, m: i64| commits.get(f).copied().unwrap_or(m);
+    let git = git_state(&project, &want);
+    let in_git = git.is_some();
+    let git = git.unwrap_or_default();
+    let time = |f: &str, m: i64| git.times.get(f).copied().unwrap_or(m);
 
     rep.files_checked = code.len();
     rep.bundle_time = docs.iter().map(|(f, m)| time(f, *m)).max().unwrap_or(0);
@@ -299,6 +404,8 @@ pub fn check(root: &Path, label: &str) -> Result<Report> {
     let mut by_file: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_dir: Vec<(String, usize)> = Vec::new();
     let mut by_glob: Vec<(String, usize)> = Vec::new();
+    // A resource that is not there: (where it could have been, concept, index in rep.gone).
+    let mut by_gone: Vec<(String, usize, usize)> = Vec::new();
     let mut concepts: Vec<(String, i64)> = Vec::new();
     for d in &bundle.docs {
         if d.is_index || d.is_log {
@@ -318,10 +425,12 @@ pub fn check(root: &Path, label: &str) -> Result<Report> {
                 Claim::File(f) => by_file.entry(f).or_default().push(id),
                 Claim::Dir(p) => by_dir.push((p, id)),
                 Claim::Glob(g) => by_glob.push((g, id)),
-                Claim::Gone => {
-                    if !rep.gone.iter().any(|(c, p)| c == &d.rel && p == &r) {
-                        rep.gone.push((d.rel.clone(), r));
-                    }
+                Claim::Gone(cands) => {
+                    let at = rep.gone.iter().position(|(c, p)| c == &d.rel && p == &r).unwrap_or_else(|| {
+                        rep.gone.push((d.rel.clone(), r.clone()));
+                        rep.gone.len() - 1
+                    });
+                    by_gone.extend(cands.into_iter().map(|c| (c, id, at)));
                 }
                 Claim::NotLocal => {}
             }
@@ -330,36 +439,110 @@ pub fn check(root: &Path, label: &str) -> Result<Report> {
 
     let unowned_base = rep.bundle_time.max(floor);
     let oldest = concepts.iter().map(|c| c.1).min().unwrap_or(i64::MAX).min(unowned_base).max(floor);
-    let mut stale: BTreeMap<usize, Vec<(String, i64)>> = BTreeMap::new();
-    for (f, m) in &code {
-        let t = time(f, *m);
+    // Added and removed files since the oldest knowledge, from git's history.
+    let events = if in_git { git_events(&project, oldest) } else { HashMap::new() };
+    // The first add or removal of a path after a time: Some(true) when it is an add.
+    let first_after = |f: &str, b: i64| events.get(f).and_then(|v| v.iter().filter(|(t, _)| *t > b).min_by_key(|(t, _)| *t)).map(|(_, add)| *add);
+    // Added or changed, for a file that is there now, compared with the state at time b.
+    let kind = |f: &str, b: i64| match first_after(f, b) {
+        Some(true) => Kind::Added,
+        Some(false) => Kind::Changed,
+        // In HEAD, with no add after b: the file was there at b.
+        None if git.tracked.contains(f) && git.dirty.get(f) != Some(&'A') => Kind::Changed,
+        // git has no history of the file: its creation time decides. Without one, a file
+        // git does not track is new, and a file in a folder without git is changed.
+        None => match born(&project.join(f)) {
+            Some(t) if t > b => Kind::Added,
+            Some(_) => Kind::Changed,
+            None if in_git => Kind::Added,
+            None => Kind::Changed,
+        },
+    };
+
+    // Each path to compare: (path, time, deleted). A submodule that differs from HEAD has
+    // no time (its pointer moved and no commit records when), so it is left out.
+    let mut items: Vec<(String, i64, bool)> = code.iter().filter(|(f, _)| !subs.contains(f) || git.times.contains_key(f)).map(|(f, m)| (f.clone(), time(f, *m), false)).collect();
+    let mut deleted: HashMap<String, i64> = HashMap::new();
+    for (f, evs) in &events {
+        if let Some(t) = evs.iter().filter(|(_, add)| !*add).map(|(t, _)| *t).max() {
+            deleted.insert(f.clone(), t);
+        }
+    }
+    for (f, s) in &git.dirty {
+        if *s == 'D' {
+            deleted.insert(f.clone(), folder_time(&project, f));
+        }
+    }
+    let mut nested: HashMap<PathBuf, bool> = HashMap::new();
+    for (f, t) in deleted {
+        let here = std::fs::symlink_metadata(project.join(&f)).is_ok();
+        if here || f.split('/').any(|p| p == ".okf" || p == ".okfcache") || filter.skips(&f) || in_nested_bundle(&project, &f, &mut nested) {
+            continue;
+        }
+        items.push((f, t, true));
+    }
+
+    let mut stale: BTreeMap<usize, Vec<Change>> = BTreeMap::new();
+    let mut explained: HashSet<usize> = HashSet::new();
+    for (f, t, gone) in &items {
+        let (t, gone) = (*t, *gone);
         if t <= oldest {
             continue;
         }
+        let sub = subs.contains(f);
+        // A submodule is a folder: a folder claim or a glob for the files below it owns it.
+        let below = format!("{f}/");
         let mut owners: Vec<usize> = by_file.get(f).cloned().unwrap_or_default();
-        owners.extend(by_dir.iter().filter(|(p, _)| f.starts_with(p.as_str())).map(|(_, id)| *id));
-        owners.extend(by_glob.iter().filter(|(g, _)| crate::gate::glob_match(g, f)).map(|(_, id)| *id));
+        owners.extend(by_dir.iter().filter(|(p, _)| f.starts_with(p.as_str()) || (sub && below.starts_with(p.as_str()))).map(|(_, id)| *id));
+        owners.extend(by_glob.iter().filter(|(g, _)| crate::gate::glob_match(g, f) || (sub && crate::gate::glob_match(g, &format!("{below}_")))).map(|(_, id)| *id));
+        if gone {
+            for (c, id, at) in &by_gone {
+                if f == c || f.starts_with(&format!("{c}/")) {
+                    owners.push(*id);
+                    if t > concepts[*id].1.max(floor) {
+                        explained.insert(*at);
+                    }
+                }
+            }
+        }
         owners.sort_unstable();
         owners.dedup();
+        // None: the file was added and removed after the knowledge, so nothing differs.
+        let change = |b: i64| {
+            if !gone {
+                return Some(Change { path: f.clone(), time: t, kind: kind(f, b), submodule: sub });
+            }
+            (first_after(f, b) != Some(true)).then(|| Change { path: f.clone(), time: t, kind: Kind::Deleted, submodule: false })
+        };
         if owners.is_empty() {
             if t > unowned_base {
-                rep.unowned.push((f.clone(), t));
+                rep.unowned.extend(change(unowned_base));
             }
             continue;
         }
         for id in owners {
-            if t > concepts[id].1.max(floor) {
-                stale.entry(id).or_default().push((f.clone(), t));
+            let b = concepts[id].1.max(floor);
+            if t > b {
+                stale.entry(id).or_default().extend(change(b));
             }
         }
     }
-    let newest_first = |v: &mut Vec<(String, i64)>| v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // A missing resource that git shows as deleted is in the lists above.
+    let mut at = 0;
+    rep.gone.retain(|_| {
+        at += 1;
+        !explained.contains(&(at - 1))
+    });
+    let newest_first = |v: &mut Vec<Change>| v.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.path.cmp(&b.path)));
     newest_first(&mut rep.unowned);
     for (id, mut files) in stale {
+        if files.is_empty() {
+            continue;
+        }
         newest_first(&mut files);
         rep.concepts.push(StaleConcept { concept: concepts[id].0.clone(), time: concepts[id].1, files });
     }
-    rep.concepts.sort_by(|a, b| b.files[0].1.cmp(&a.files[0].1).then_with(|| a.concept.cmp(&b.concept)));
+    rep.concepts.sort_by(|a, b| b.files[0].time.cmp(&a.files[0].time).then_with(|| a.concept.cmp(&b.concept)));
     rep.project = Some(project);
     Ok(rep)
 }
@@ -374,7 +557,7 @@ pub fn files(bundles: &[(PathBuf, String, String)], out: &mut Vec<u8>) -> Result
         }
         let project = crate::gate::default_repo_root(root);
         let filter = crate::hook::CodeFilter::new(&crate::hook::parse_upkeep_config(root).ignore)?;
-        let mut all = project_files(&project);
+        let (mut all, _) = project_files(&project);
         all.sort();
         writeln!(out, "# {label}: {} files in {}", all.len(), project.display())?;
         for (f, _) in all {
@@ -384,9 +567,9 @@ pub fn files(bundles: &[(PathBuf, String, String)], out: &mut Vec<u8>) -> Result
     Ok(())
 }
 
-fn list(out: &mut Vec<u8>, files: &[(String, i64)]) -> Result<()> {
-    for (f, t) in files.iter().take(MAX_SHOWN) {
-        writeln!(out, "    {}  {f}", crate::changes::fmt_full(*t))?;
+fn list(out: &mut Vec<u8>, files: &[Change]) -> Result<()> {
+    for c in files.iter().take(MAX_SHOWN) {
+        writeln!(out, "    {}  {:<7}  {}{}", crate::changes::fmt_full(c.time), c.kind.word(), c.path, if c.submodule { " (submodule)" } else { "" })?;
     }
     if files.len() > MAX_SHOWN {
         writeln!(out, "    ... {} more", files.len() - MAX_SHOWN)?;
@@ -399,7 +582,17 @@ pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: boo
     let reports: Vec<Report> = bundles.iter().map(|(root, label, _)| check(root, label)).collect::<Result<_>>()?;
     let stale = reports.iter().filter(|r| r.is_stale()).count();
     if as_json {
-        let pairs = |v: &[(String, i64)]| v.iter().map(|(f, t)| json!({"path": f, "changed": t})).collect::<Vec<_>>();
+        let pairs = |v: &[Change]| {
+            v.iter()
+                .map(|c| {
+                    let mut j = json!({"path": c.path, "changed": c.time, "kind": c.kind.word()});
+                    if c.submodule {
+                        j["submodule"] = json!(true);
+                    }
+                    j
+                })
+                .collect::<Vec<_>>()
+        };
         let v: Vec<_> = reports
             .iter()
             .map(|r| {
@@ -434,6 +627,13 @@ pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: boo
             }
             writeln!(out, "\n{}: {} concept(s) older than their code, {} changed file(s) no concept names", r.label, r.concepts.len(), r.unowned.len())?;
             writeln!(out, "  code folder {} ({} files), bundle last changed {}", project.display(), r.files_checked, crate::changes::fmt_full(r.bundle_time))?;
+            let mut seen: HashMap<&str, Kind> = HashMap::new();
+            for c in r.concepts.iter().flat_map(|c| c.files.iter()).chain(r.unowned.iter()) {
+                // A file two concepts name can be added for one and changed for the other.
+                seen.entry(c.path.as_str()).and_modify(|k| if c.kind == Kind::Added { *k = Kind::Added }).or_insert(c.kind);
+            }
+            let count = |k: Kind| seen.values().filter(|v| **v == k).count();
+            writeln!(out, "  {} added, {} changed, {} deleted", count(Kind::Added), count(Kind::Changed), count(Kind::Deleted))?;
             if let Some(t) = r.reviewed {
                 writeln!(out, "  okf log --none recorded {}: older changes do not count", crate::changes::fmt_full(t))?;
             }

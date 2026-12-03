@@ -2046,6 +2046,11 @@ fn stale_without_git_reads_every_file_and_follows_gitignore() {
     assert_eq!(v["stale_bundles"], 1);
     assert_eq!(v["bundles"][0]["concepts"].as_array().unwrap().len(), 2);
     assert_eq!(v["bundles"][0]["no_concept"].as_array().unwrap().len(), 2);
+    // Without git, a file made after the knowledge is added.
+    d.write("web/made.js", "let m = 1;\n");
+    let out = text(&run(&["stale"]));
+    assert!(out.contains("  added    web/made.js\n"), "{out}");
+    std::fs::remove_file(d.path.join("web/made.js")).unwrap();
     // Updating one concept clears its file only.
     set_mtime(&d.path.join(".okf/design/api.md"), 30);
     let out = text(&run(&["stale"]));
@@ -2098,6 +2103,114 @@ fn stale_with_git_uses_commit_times_and_uncommitted_edits() {
     d.write("src/new.rs", "fn new() {}\n");
     let out = text(&run(&["stale"]));
     assert!(out.contains("0 concept(s) older than their code, 2 changed file(s) no concept names") && out.contains("  src/other.rs\n") && out.contains("  src/new.rs\n"), "{out}");
+}
+
+#[test]
+fn stale_marks_added_changed_and_deleted_files() {
+    let (d, run) = stale_project();
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let git = |args: &[&str], date: &str| {
+        let o = Command::new("git").args(args).current_dir(&d.path).env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).output().unwrap();
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"], "");
+    git(&["config", "user.email", "t@t.local"], "");
+    git(&["config", "user.name", "Test"], "");
+    git(&["add", "."], "");
+    git(&["commit", "-q", "-m", "one"], "2025-06-01T12:00:00+0000");
+    // A file that is added and removed after the knowledge: nothing differs, so it is not listed.
+    d.write("src/tmp.rs", "fn tmp() {}\n");
+    git(&["add", "."], "");
+    git(&["commit", "-q", "-m", "tmp"], "2025-06-05T12:00:00+0000");
+    d.write("src/other.rs", "fn other() {}\nfn edited() {}\n");
+    d.write("web/new.js", "let n = 1;\n");
+    std::fs::remove_file(d.path.join("src/api.rs")).unwrap();
+    std::fs::remove_file(d.path.join("src/tmp.rs")).unwrap();
+    git(&["add", "-A"], "");
+    git(&["commit", "-q", "-m", "code"], "2025-06-10T12:00:00+0000");
+    let out = text(&run(&["stale"]));
+    for want in [
+        "2 concept(s) older than their code, 1 changed file(s) no concept names",
+        "  1 added, 1 changed, 1 deleted\n",
+        "  design/api.md (changed 2025-06-01 ",
+        "  deleted  src/api.rs\n",
+        "  design/ui.md (changed 2025-06-01 ",
+        "  added    web/new.js\n",
+        "  changed  src/other.rs\n",
+    ] {
+        assert!(out.contains(want), "lacks {want:?}:\n{out}");
+    }
+    // The deleted resource is in the list, so it is not also a resource that is not found.
+    for not in ["src/tmp.rs", "is not in the code folder"] {
+        assert!(!out.contains(not), "has {not:?}:\n{out}");
+    }
+    assert!(!run(&["stale", "--check"]).status.success());
+    let v: serde_json::Value = serde_json::from_str(&text(&run(&["stale", "--json"]))).unwrap();
+    let b = &v["bundles"][0];
+    let kinds = |list: &serde_json::Value| list.as_array().unwrap().iter().map(|c| format!("{} {}", c["kind"].as_str().unwrap(), c["path"].as_str().unwrap())).collect::<Vec<_>>();
+    let mut named: Vec<String> = b["concepts"].as_array().unwrap().iter().flat_map(|c| kinds(&c["newer_code"])).collect();
+    named.sort();
+    assert_eq!(named, ["added web/new.js", "deleted src/api.rs"]);
+    assert_eq!(kinds(&b["no_concept"]), ["changed src/other.rs"]);
+    assert_eq!(b["resource_not_found"].as_array().unwrap().len(), 0);
+    // Commit the knowledge: up to date. Then changes git has not committed.
+    d.write(".okf/design/api.md", "---\ntype: Design\ntitle: API\ndescription: a\n---\n\n# API\n\nremoved\n");
+    d.write(".okf/design/ui.md", "---\ntype: Design\ntitle: UI\ndescription: u\ncovers: [\"web/**\"]\n---\n\n# UI\n\nmore\n");
+    git(&["commit", "-q", "-am", "docs"], "2025-06-11T12:00:00+0000");
+    let clean = run(&["stale", "--check"]);
+    assert!(clean.status.success(), "{}", text(&clean));
+    std::fs::remove_file(d.path.join("web/app.js")).unwrap();
+    d.write("src/fresh.rs", "fn fresh() {}\n");
+    let out = text(&run(&["stale"]));
+    for want in ["  design/ui.md (changed 2025-06-11 ", "  deleted  web/app.js\n", "  added    src/fresh.rs\n", "  1 added, 0 changed, 1 deleted\n"] {
+        assert!(out.contains(want), "lacks {want:?}:\n{out}");
+    }
+}
+
+#[test]
+fn stale_counts_a_submodule_as_one_entry() {
+    let d = tempdir::Dir::new();
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let git = |dir: &str, args: &[&str], date: &str| {
+        let o = Command::new("git")
+            .args(["-c", "protocol.file.allow=always", "-c", "user.email=t@t.local", "-c", "user.name=Test", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(d.path.join(dir))
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    };
+    d.write("lib/lib.rs", "v1\n");
+    git("lib", &["init", "-q"], "");
+    git("lib", &["add", "."], "");
+    git("lib", &["commit", "-q", "-m", "lib"], "2025-05-01T12:00:00+0000");
+    d.write("app/.okf/index.md", "---\nokf_version: \"0.2\"\n---\n\n# Index\n\n* [Vendor](vendor.md) - v\n");
+    d.write("app/.okf/vendor.md", "---\ntype: Design\ntitle: Vendor\ndescription: v\ncovers: [\"vendor/lib/**\"]\n---\n\n# Vendor\n\ntext\n");
+    d.write("app/src/main.rs", "fn main() {}\n");
+    git("app", &["init", "-q"], "");
+    git("app", &["submodule", "-q", "add", "../lib", "vendor/lib"], "");
+    git("app", &["add", "."], "");
+    git("app", &["commit", "-q", "-m", "one"], "2025-06-01T12:00:00+0000");
+    let (bundle, state) = (d.path.join("app/.okf"), d.path.join("state"));
+    std::fs::create_dir_all(&state).unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_okf")).env_remove("OKF_CACHE_DIR").env("TMPDIR", &state).arg("--bundle").arg(&bundle).args(args).output().unwrap();
+    // The submodule is one entry; the files inside it are the other repository's.
+    let files = text(&run(&["stale", "--files"]));
+    assert!(files.lines().any(|l| l == "code vendor/lib") && !files.contains("vendor/lib/lib.rs"), "{files}");
+    let clean = run(&["stale", "--check"]);
+    assert!(clean.status.success(), "{}", text(&clean));
+    // A commit that moves the pointer is a change to the submodule's entry.
+    d.write("lib/lib.rs", "v2\n");
+    git("lib", &["commit", "-q", "-am", "v2"], "2025-06-05T12:00:00+0000");
+    git("app/vendor/lib", &["pull", "-q", "origin", "HEAD"], "");
+    git("app", &["add", "vendor/lib"], "");
+    git("app", &["commit", "-q", "-m", "bump"], "2025-06-10T12:00:00+0000");
+    let out = text(&run(&["stale"]));
+    assert!(out.contains("  vendor.md (changed 2025-06-01 ") && out.contains("  changed  vendor/lib (submodule)\n") && out.contains("    2025-06-10 "), "{out}");
+    let v: serde_json::Value = serde_json::from_str(&text(&run(&["stale", "--json"]))).unwrap();
+    assert_eq!(v["bundles"][0]["concepts"][0]["newer_code"][0]["submodule"], true);
 }
 
 #[test]
