@@ -716,3 +716,119 @@ fn f_multi_bundle_root_stays_silent_on_non_okf_prompts() {
     let out = hook_prompt(&inside, &state, "how do we do invoice rounding?", None);
     assert!(out.contains("decisions/0001-invoice-rounding.md"), "single bundle lost its hit:\n{out}");
 }
+
+#[test]
+fn g_prompt_hook_dedupes_claude_format_and_skips_home_downscan() {
+    let ws = synthetic_workspace("g-dedup-home");
+    let state = tempdir("g-dedup-state");
+    let inside = ws.join("billing-api");
+    fs::create_dir_all(inside.join(".git")).unwrap();
+
+    // Same (session_id, prompt) in Claude format (e.g. via `ccp hook-adapt agy PreInvocation`)
+    // must answer once and stay silent on the repeat.
+    let first = hook_prompt(&inside, &state, "how do we do invoice rounding?", Some("sess-dedup-1"));
+    assert!(first.contains("0001-invoice-rounding.md"), "first call must answer:\n{first}");
+    let second = hook_prompt(&inside, &state, "how do we do invoice rounding?", Some("sess-dedup-1"));
+    assert!(second.is_empty(), "duplicate (session_id, prompt) must be silent, got:\n{second}");
+
+    // A different prompt in the same session still answers.
+    let other = hook_prompt(&inside, &state, "explain banker's rounding on invoice totals", Some("sess-dedup-1"));
+    assert!(other.contains("0001-invoice-rounding.md"), "new prompt in same session must answer:\n{other}");
+
+    // Built-in down-scan is skipped at $HOME when no okf.config.toml is configured.
+    let v = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "in billing-api, how do we do invoice rounding?",
+        "cwd": ws.to_string_lossy(),
+    });
+    let out = run_okf(
+        &ws,
+        &["hook", "prompt"],
+        &[
+            ("TMPDIR", state.to_str().unwrap()),
+            ("HOME", ws.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", state.to_str().unwrap()),
+        ],
+        Some(&v.to_string()),
+    );
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).is_empty(),
+        "must not down-scan $HOME without okf.config.toml, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn h_stop_hook_parses_agy_transcript_in_any_format() {
+    let repo = tempdir("h-agy-transcript");
+    let state = tempdir("h-agy-transcript-state");
+    write(&repo.join(".okf/index.md"), "---\nokf_version: '0.2'\n---\n# Index\n");
+    write(&repo.join("src/a.rs"), "fn a() {}\n");
+    git_init_commit(&repo);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    touch_epoch(&repo.join(".okf/index.md"), now - 60);
+
+    // Edit src/a.rs strictly after the commit timestamp, and give an agy transcript whose
+    // tool_calls touched src/a.rs during that window.
+    let edit_ts = now + 5;
+    write(&repo.join("src/a.rs"), "fn a() { 42 }\n");
+    touch_epoch(&repo.join("src/a.rs"), edit_ts);
+    let edit_iso = chrono::DateTime::from_timestamp(edit_ts as i64, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let transcript = state.join("agy-transcript.jsonl");
+    let file_path = repo.join("src/a.rs");
+    let t_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index": 0, "type": "USER_INPUT", "created_at": edit_iso, "content": "edit a"}),
+        serde_json::json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": edit_iso,
+            "tool_calls": [{"name": "edit_file", "args": {"Path": serde_json::to_string(&file_path.to_string_lossy()).unwrap()}}]
+        })
+    );
+    write(&transcript, &t_body);
+
+    // Run in Claude format (like `ccp hook-adapt agy Stop`) pointing at the agy transcript.
+    let payload = serde_json::json!({
+        "session_id": "conv-agy-adapted",
+        "cwd": state.to_string_lossy(),
+        "transcript_path": transcript.to_string_lossy(),
+    })
+    .to_string();
+    let out = run_okf(
+        &state,
+        &["hook", "stop"],
+        &[("TMPDIR", state.to_str().unwrap())],
+        Some(&payload),
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("src/a.rs"), "agy transcript tool_calls must discover repo even when cwd is elsewhere:\n{stdout}");
+}
+
+#[test]
+fn i_cli_positional_bundle_and_normalized_anchor_fallback() {
+    let dir = tempdir("i-cli-ergonomics");
+    let b = dir.join(".okf");
+    write(&b.join("index.md"), "---\nokf_version: '0.2'\n---\n# Index\n\n* [Vet](vet.md) - Vet.\n");
+    write(&b.join("vet.md"), "---\ntype: Architecture\ntitle: Vet\ndescription: Vet\n---\n# Changing vet.json\nDetails about vet.json.\n");
+
+    // Positional bundle on `okf log add .okf "msg"` works from parent dir.
+    let out = run_okf(&dir, &["log", "add", ".okf", "Recorded positional log entry"], &[], None);
+    assert!(out.status.success(), "log add .okf failed: {}", String::from_utf8_lossy(&out.stderr));
+    let log_text = fs::read_to_string(b.join("log.md")).unwrap();
+    assert!(log_text.contains("Recorded positional log entry"));
+
+    // Positional bundle on `okf index --check .okf` works.
+    let out = run_okf(&dir, &["index", "--check", ".okf"], &[], None);
+    assert!(out.status.success(), "index --check .okf failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Normalized alphanumeric anchor fallback: `#changing-vetjson` matches `# Changing vet.json`.
+    let out = run_okf(&dir, &["show", "vet.md#changing-vetjson"], &[], None);
+    assert!(out.status.success(), "normalized anchor fallback failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Details about vet.json."));
+}

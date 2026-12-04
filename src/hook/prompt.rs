@@ -9,7 +9,7 @@
 //! keeps its gate, the other bundles must be anchored too (see `select_scoped`).
 //! Never fails the prompt: every error exits 0 with no output.
 
-use super::{HookFormat, agy_inject_system_message, field_any, first_object};
+use super::{HookFormat, HookInput, agy_inject_system_message};
 use crate::bundle::{self, LoadOpts};
 use crate::cache;
 use crate::search::{Index, Tokenizer};
@@ -44,34 +44,23 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
         return None;
     }
 
-    let fields = first_object(input)?;
-    let raw_prompt = match format {
-        HookFormat::Claude => field_any(&fields, &["prompt", "lastUserInput"]),
-        HookFormat::Agy => field_any(&fields, &["lastUserInput", "prompt"]),
-    };
-    let prompt = strip_system_reminders(&raw_prompt);
+    let hi = HookInput::parse(input, format)?;
+    let prompt = strip_system_reminders(&hi.prompt);
     let prompt = prompt.trim();
     if prompt.len() < 3 || should_skip_prompt(prompt) {
         return None;
     }
-    // agy runs PreInvocation before every model call of a turn, and an injected
-    // system message persists in the trajectory: answer each user input once.
-    if format == HookFormat::Agy && agy_already_answered(&fields, prompt) {
+    // Dedupe per (session, prompt) across all formats: agy runs PreInvocation before every
+    // model call of a turn (both natively and via `ccp hook-adapt` in Claude format), and
+    // retries in any harness would otherwise re-inject identical context.
+    if already_answered(&hi.session_id, prompt) {
         return None;
     }
 
-    let mut cwd = field_any(&fields, &["cwd"]);
-    if cwd.is_empty() && format == HookFormat::Agy {
-        if let Some(arr) = fields.get("workspacePaths").and_then(|v| v.as_array()) {
-            if let Some(first) = arr.first().and_then(|v| v.as_str()) {
-                cwd = first.to_string();
-            }
-        }
-    }
-    let start_dir = if cwd.is_empty() {
+    let start_dir = if hi.cwd.is_empty() {
         std::env::current_dir().ok()?
     } else {
-        PathBuf::from(cwd)
+        PathBuf::from(hi.cwd)
     };
 
     let opts = LoadOpts { ignore: true, count_ignored: false };
@@ -106,6 +95,10 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
         // A config is in effect and its set is empty: no bundle, no down-scan.
         None if scope.configured => return None,
         None => {
+            // Never down-scan $HOME by default: configure okf.config.toml for shared bundles.
+            if is_home_dir(&start_dir) {
+                return None;
+            }
             // Multi-bundle workspace root: down-scan for sub-bundles (codegraph planFrontload style).
             let bundles = bundle::discover_below(&start_dir, crate::config::LEGACY_SCAN_DEPTH);
             if bundles.is_empty() {
@@ -914,17 +907,24 @@ mod tests {
 
 }
 
-/// True when this agy conversation already got an answer for this exact user
-/// input. Records the input otherwise. A state error never blocks the hook: it
-/// answers again, which costs tokens but loses nothing.
-fn agy_already_answered(fields: &serde_json::Map<String, serde_json::Value>, prompt: &str) -> bool {
+/// True when `dir` canonicalizes to `$HOME`.
+fn is_home_dir(dir: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| h.canonicalize().ok()) else {
+        return false;
+    };
+    dir.canonicalize().ok().as_deref() == Some(home.as_path())
+}
+
+/// True when this session already got an answer for this exact user input.
+/// Records the input otherwise. Works across all hook formats (`session_id` or `conversationId`).
+/// A state error never blocks the hook: it answers again, which costs tokens but loses nothing.
+fn already_answered(session_id: &str, prompt: &str) -> bool {
     use std::hash::{Hash, Hasher};
-    let conv = field_any(fields, &["conversationId"]);
-    if conv.is_empty() {
+    if session_id.is_empty() {
         return false;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    conv.hash(&mut h);
+    session_id.hash(&mut h);
     let conv_key = format!("{:016x}", h.finish());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prompt.hash(&mut h);

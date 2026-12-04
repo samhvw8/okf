@@ -2,6 +2,9 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-04
+* 11:01 **Update**: Unified HookInput across hooks, extracted auto-detecting src/hook/transcript.rs (Claude + agy), enabled format-independent prompt dedupe, skipped built-in $HOME down-scan, and added positional bundle support for log add/index plus normalized anchor fallback in show
+
 ## 2026-12-03
 * 18:15 **Update**: Release 0.3.3: `okf stale` reads a file's creation time with `statx` on Linux, so `added` works in the musl release builds. 0.3.2 has a tag and no release: its Linux build failed the test for this.
 * 17:24 **Update**: Release 0.3.2: the session-start hook line for `okf stale` says added, changed or deleted; the skill's search-scope reference points at the example config files.

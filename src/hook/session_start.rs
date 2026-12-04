@@ -3,7 +3,7 @@
 //! and records a per-session baseline for `okf hook stop`.
 
 use super::{
-    HookFormat, agy_inject_system_message, dirname, field_any, find_git_root, first_object,
+    HookFormat, HookInput, agy_inject_system_message, dirname, find_git_root,
     is_inside_work_tree, record_baseline, steps_aside,
 };
 use anyhow::Result;
@@ -19,16 +19,9 @@ Documentation convention: project knowledge is written as OKF (Open Knowledge Fo
 ";
 
 pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u8>> {
-    let fields = first_object(input).unwrap_or_default();
-    let mut raw = field_any(&fields, &["cwd"]);
-    if raw.is_empty() && format == HookFormat::Agy {
-        if let Some(arr) = fields.get("workspacePaths").and_then(|v| v.as_array()) {
-            if let Some(first) = arr.first().and_then(|v| v.as_str()) {
-                raw = first.to_string();
-            }
-        }
-    }
-    let session_id = field_any(&fields, &["session_id", "conversationId"]);
+    let hi = HookInput::parse_or_default(input, format);
+    let raw = hi.cwd;
+    let session_id = hi.session_id;
 
     let start = if raw.is_empty() {
         std::env::current_dir()?.to_string_lossy().into_owned()

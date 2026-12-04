@@ -4,6 +4,7 @@
 mod prompt;
 mod session_start;
 mod stop;
+mod transcript;
 pub(crate) use stop::CodeFilter;
 
 /// When okf log --none last recorded that this repo needs no bundle update.
@@ -123,6 +124,49 @@ pub(crate) fn field_any(fields: &Map<String, Value>, keys: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+/// Normalized hook stdin payload across harnesses (Claude Code snake_case, agy camelCase,
+/// or adapted payloads via `ccp hook-adapt`). Add new harness field aliases here once.
+#[derive(Default)]
+pub(crate) struct HookInput {
+    pub session_id: String,
+    pub cwd: String,
+    pub prompt: String,
+    pub transcript_path: String,
+    pub stop_hook_active: bool,
+}
+
+impl HookInput {
+    pub(crate) fn parse(input: &str, format: HookFormat) -> Option<Self> {
+        let fields = first_object(input)?;
+        let mut cwd = field_any(&fields, &["cwd"]);
+        if cwd.is_empty() {
+            if let Some(first) = fields
+                .get("workspacePaths")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+            {
+                cwd = first.to_string();
+            }
+        }
+        let prompt = match format {
+            HookFormat::Claude => field_any(&fields, &["prompt", "lastUserInput"]),
+            HookFormat::Agy => field_any(&fields, &["lastUserInput", "prompt"]),
+        };
+        Some(Self {
+            session_id: field_any(&fields, &["session_id", "conversationId"]),
+            cwd,
+            prompt,
+            transcript_path: field_any(&fields, &["transcript_path", "transcriptPath"]),
+            stop_hook_active: field_any(&fields, &["stop_hook_active", "continuationActive"]) == "true",
+        })
+    }
+
+    pub(crate) fn parse_or_default(input: &str, format: HookFormat) -> Self {
+        Self::parse(input, format).unwrap_or_default()
+    }
 }
 
 /// POSIX `dirname`. A relative path with no slash gives "." (the caller must stop there).

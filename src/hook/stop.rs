@@ -2,58 +2,17 @@
 //! Blocks a stop once when this session changed a repo that has a bundle and the bundle
 //! did not change after that work, or when a new concept is missing from its index.
 
+use super::transcript::{first_timestamp, transcript_calls};
 use super::{
-    HookFormat, field_any, file_mtime, first_object, git, is_agent_ops_worker, load_baseline,
-    load_no_update, now_epoch, parse_upkeep_config, read_git_head_fast, repo_hash,
-    safe_session_id, state_root, steps_aside, strip_last, values,
+    HookFormat, HookInput, file_mtime, git, is_agent_ops_worker, load_baseline, load_no_update,
+    now_epoch, parse_upkeep_config, read_git_head_fast, repo_hash, safe_session_id, state_root,
+    steps_aside, strip_last,
 };
 use anyhow::{Result, anyhow};
 use regex::Regex;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-/// One tool call of this session that names paths, with its start and end (epoch seconds).
-struct Use {
-    key: String,
-    start: Option<i64>,
-    bg: bool,
-    x: String,
-    /// Written by a Claude Code REPL script (`isVirtual`, id `repl_...`): stamped when the
-    /// script settled, not when the call ran.
-    from_script: bool,
-}
-
-/// Settle events of REPL scripts in the transcript, as (settled, started) epoch seconds:
-/// `<event kind="repl-eval" at="..." eval="N" ms="..." status="settled">`, escaped or not.
-fn repl_script_spans(text: &str) -> Vec<(i64, i64)> {
-    static EVAL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"kind=\\?"repl-eval\\?" at=\\?"([0-9T:.\-]+Z)\\?" eval=\\?"\d+\\?" ms=\\?"(\d+)"#).expect("static pattern")
-    });
-    EVAL.captures_iter(text)
-        .filter_map(|c| {
-            let at = parse_iso(&c[1])?;
-            let ms: i64 = c[2].parse().ok()?;
-            Some((at, at - ms / 1000))
-        })
-        .collect()
-}
-
-/// Where a call written by a REPL script really started: its script's start from the settle
-/// event at the same moment, else the latest REPL call at or before it, else its own stamp.
-fn script_start(stamp: i64, spans: &[(i64, i64)], repl_calls: &[i64]) -> i64 {
-    spans
-        .iter()
-        .filter(|(settled, _)| (settled - stamp).abs() <= 2)
-        .map(|(_, started)| *started)
-        .min()
-        .or_else(|| repl_calls.iter().copied().filter(|&s| s <= stamp).max())
-        .unwrap_or(stamp)
-        .min(stamp)
-}
-
-/// Paths a call can name: `~`, `$HOME` or `/` followed by path characters.
-const PATH_PATTERN: &str = r"(?:~|\$HOME|/)[A-Za-z0-9._@+/-]+";
 
 /// Files that never need a bundle update: docs of agent config, and lock files.
 const EXCLUDE_PATTERNS: [&str; 4] = [
@@ -148,18 +107,11 @@ fn matches_ignore(path: &str, custom_globs: &[String]) -> bool {
 }
 
 pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u8>> {
-    let fields = first_object(input).unwrap_or_default();
-    let active = field_any(&fields, &["stop_hook_active", "continuationActive"]) == "true";
-    let session = field_any(&fields, &["session_id", "conversationId"]);
-    let transcript = field_any(&fields, &["transcript_path", "transcriptPath"]);
-    let mut cwd = field_any(&fields, &["cwd"]);
-    if cwd.is_empty() && format == HookFormat::Agy {
-        if let Some(arr) = fields.get("workspacePaths").and_then(|v| v.as_array()) {
-            if let Some(first) = arr.first().and_then(|v| v.as_str()) {
-                cwd = first.to_string();
-            }
-        }
-    }
+    let hi = HookInput::parse_or_default(input, format);
+    let active = hi.stop_hook_active;
+    let session = hi.session_id;
+    let transcript = hi.transcript_path;
+    let cwd = hi.cwd;
     if active || session.is_empty() {
         return Ok(allow_output(format));
     }
@@ -174,9 +126,9 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
     let now = now_epoch();
     let home = std::env::var("HOME").unwrap_or_default();
 
-    // Session start and this session's calls: from Claude transcript if present (Claude format),
+    // Session start and this session's calls: auto-detect Claude or agy transcript if present,
     // else cwd any time (baseline narrows it).
-    let use_transcript = format == HookFormat::Claude && !transcript.is_empty() && Path::new(&transcript).is_file();
+    let use_transcript = !transcript.is_empty() && Path::new(&transcript).is_file();
     let transcript_text = if use_transcript {
         Some(read_transcript(&transcript))
     } else {
@@ -476,174 +428,6 @@ fn read_transcript(path: &str) -> String {
     }
 }
 
-/// The first timestamp of the transcript as written, and its epoch seconds (0 when not parsed).
-fn first_timestamp(text: &str) -> (String, i64) {
-    for value in values(text) {
-        let Ok(value) = value else { break };
-        let ts = match value {
-            Value::Null => continue,
-            Value::Object(m) => match m.get("timestamp") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => continue,
-                Some(ts) => ts.clone(),
-            },
-            _ => break,
-        };
-        let epoch = match &ts {
-            Value::String(s) => parse_iso(s).unwrap_or(0),
-            _ => 0,
-        };
-        return (super::jq_text(Some(&ts)), epoch);
-    }
-    (String::new(), 0)
-}
-
-/// The tool calls of the transcript that name paths, as (start, end, path). A path "." stands
-/// for the call itself. Any unreadable line makes jq abort, so the whole result is empty then.
-fn transcript_calls(text: &str, now: i64, home: &str) -> Vec<(i64, i64, String)> {
-    let path_re = Regex::new(PATH_PATTERN).expect("static path pattern");
-    let mut uses: Vec<Use> = Vec::new();
-    let mut results: HashMap<String, Option<i64>> = HashMap::new();
-    let script_spans = repl_script_spans(text);
-    let mut repl_calls: Vec<i64> = Vec::new();
-    for value in values(text) {
-        let entry = match value {
-            Ok(Value::Object(e)) => e,
-            Ok(Value::Null) => continue,
-            _ => return Vec::new(),
-        };
-        let stamp = epoch_of(entry.get("timestamp"));
-        let kind = entry.get("type").and_then(Value::as_str);
-        let is_virtual = entry.get("isVirtual") == Some(&Value::Bool(true));
-        match kind {
-            Some("assistant") => {
-                let content = match entry.get("message") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::Object(m)) => m.get("content"),
-                    Some(_) => return Vec::new(),
-                };
-                let Some(Value::Array(items)) = content else { continue };
-                for item in items {
-                    let it = match item {
-                        Value::Object(it) => it,
-                        Value::Null => continue,
-                        _ => return Vec::new(),
-                    };
-                    if it.get("type").and_then(Value::as_str) != Some("tool_use") {
-                        continue;
-                    }
-                    let input = match it.get("input") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::Object(m)) => Some(m),
-                        Some(_) => return Vec::new(),
-                    };
-                    let bg = input.and_then(|m| m.get("run_in_background")) == Some(&Value::Bool(true));
-                    let x = input
-                        .map(|m| {
-                            ["file_path", "path", "command"]
-                                .iter()
-                                .filter_map(|k| m.get(*k).and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default();
-                    let key = key_text(it.get("id"));
-                    let from_script = is_virtual || key.starts_with("repl_");
-                    if !from_script && it.get("name").and_then(Value::as_str) == Some("REPL") {
-                        repl_calls.extend(stamp);
-                    }
-                    uses.push(Use { key, start: stamp, bg, x, from_script });
-                }
-            }
-            Some("user") => {
-                let content = match entry.get("message") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::Object(m)) => m.get("content"),
-                    Some(_) => return Vec::new(),
-                };
-                let Some(Value::Array(items)) = content else { continue };
-                for item in items {
-                    let it = match item {
-                        Value::Object(it) => it,
-                        Value::Null => continue,
-                        _ => return Vec::new(),
-                    };
-                    if it.get("type").and_then(Value::as_str) != Some("tool_result") {
-                        continue;
-                    }
-                    let Some(Value::String(id)) = it.get("tool_use_id") else {
-                        return Vec::new();
-                    };
-                    results.insert(id.clone(), stamp);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut calls = Vec::new();
-    for u in uses {
-        let Some(s) = u.start else { continue };
-        let s = if u.from_script { script_start(s, &script_spans, &repl_calls) } else { s };
-        let end = if u.bg {
-            now
-        } else {
-            results.get(&u.key).copied().flatten().unwrap_or(now)
-        };
-        calls.push((s, end, ".".to_string()));
-        for m in path_re.find_iter(&u.x) {
-            calls.push((s, end, expand_home(m.as_str(), home)));
-        }
-    }
-    calls
-}
-
-/// The path with `~` or `$HOME` at its start replaced by the home folder (the bash sed step).
-fn expand_home(p: &str, home: &str) -> String {
-    match p.strip_prefix('~').or_else(|| p.strip_prefix("$HOME")) {
-        Some(rest) => format!("{home}{rest}"),
-        None => p.to_string(),
-    }
-}
-
-/// A tool_use_id as the key jq builds for it (from_entries): strings as they are.
-fn key_text(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "null".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
-}
-
-/// Epoch seconds of a timestamp value, or None when it is not a parsable string.
-fn epoch_of(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::String(s)) => parse_iso(s),
-        _ => None,
-    }
-}
-
-/// jq's sub of the first fraction, then fromdateiso8601: parse a Z time, with or without a fraction.
-fn parse_iso(s: &str) -> Option<i64> {
-    let cleaned = drop_fraction(s);
-    chrono::NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%dT%H:%M:%SZ")
-        .ok()
-        .map(|d| d.and_utc().timestamp())
-}
-
-fn drop_fraction(s: &str) -> String {
-    let b = s.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'.' && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            return format!("{}{}", &s[..i], &s[j..]);
-        }
-    }
-    s.to_string()
-}
-
 /// The bundle's repo root for a folder: the nearest folder up with a .git, if it has a bundle.
 fn bundle_root(dir: &str) -> Option<String> {
     let mut d = dir.to_string();
@@ -808,56 +592,5 @@ mod tests {
     fn json_string_escapes_like_jq() {
         assert_eq!(json_string("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
         assert_eq!(json_string("\x7f"), format!("\"{}u007f\"", '\x5c'));
-    }
-
-    #[test]
-    fn iso_times_parse_with_or_without_fraction() {
-        assert_eq!(parse_iso("1970-01-01T00:00:10Z"), Some(10));
-        assert_eq!(parse_iso("1970-01-01T00:00:10.123Z"), Some(10));
-        assert_eq!(parse_iso("nope"), None);
-    }
-
-    /// A Claude Code REPL script writes the tool calls it made as "virtual" transcript entries,
-    /// all stamped when the script settles. Their window must reach back to the script's start,
-    /// or a bundle update made early in a long script falls outside every window.
-    fn repl_transcript(with_event: bool) -> String {
-        let mut t = String::new();
-        t.push_str(r#"{"type":"user","timestamp":"2026-11-29T14:00:00.000Z","message":{"role":"user","content":"go"}}"#);
-        t.push('\n');
-        t.push_str(r#"{"type":"assistant","timestamp":"2026-11-29T14:01:30.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"REPL","input":{"code":"await work()"}}]}}"#);
-        t.push('\n');
-        t.push_str(r#"{"type":"user","timestamp":"2026-11-29T14:01:30.100Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"(dispatched #666)"}]}}"#);
-        t.push('\n');
-        if with_event {
-            t.push_str(r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T14:02:18.019Z","content":"<event kind=\"repl-eval\" at=\"2026-11-29T14:02:18.019Z\" eval=\"666\" ms=\"45757\" status=\"settled\">"}"#);
-            t.push('\n');
-        }
-        t.push_str(r#"{"type":"assistant","isVirtual":true,"timestamp":"2026-11-29T14:02:18.020Z","message":{"content":[{"type":"tool_use","id":"repl_a","name":"Bash","input":{"command":"cd /work/repo && okf log add x"}}]}}"#);
-        t.push('\n');
-        t.push_str(r#"{"type":"user","isVirtual":true,"timestamp":"2026-11-29T14:02:18.020Z","message":{"content":[{"type":"tool_result","tool_use_id":"repl_a","content":"ok"}]}}"#);
-        t.push('\n');
-        t
-    }
-
-    #[test]
-    fn repl_virtual_calls_span_their_script_from_the_settle_event() {
-        let calls = transcript_calls(&repl_transcript(true), 0, "/h");
-        let c = calls.iter().find(|c| c.2 == "/work/repo").expect("call for /work/repo");
-        let settle = parse_iso("2026-11-29T14:02:18Z").unwrap();
-        assert_eq!((c.0, c.1), (settle - 45, settle), "{calls:?}");
-    }
-
-    #[test]
-    fn repl_virtual_calls_without_an_event_start_at_the_latest_repl_call() {
-        let calls = transcript_calls(&repl_transcript(false), 0, "/h");
-        let c = calls.iter().find(|c| c.2 == "/work/repo").expect("call for /work/repo");
-        assert_eq!(c.0, parse_iso("2026-11-29T14:01:30Z").unwrap(), "{calls:?}");
-    }
-
-    #[test]
-    fn home_expansion_matches_the_sed_step() {
-        assert_eq!(expand_home("~/x", "/h"), "/h/x");
-        assert_eq!(expand_home("$HOME/x", "/h"), "/h/x");
-        assert_eq!(expand_home("/a/b", "/h"), "/a/b");
     }
 }

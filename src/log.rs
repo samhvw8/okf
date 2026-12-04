@@ -23,11 +23,14 @@ pub enum LogCmd {
         width: usize,
     },
     /// Add an entry, stamped with the local time (HH:MM), at the top of today's date section, creating the section if needed.
+    /// Accepts `okf log add "<text>"` or `okf log add <bundle> "<text>"`.
     Add {
         /// Entry type, e.g. Update, Creation, Decision, Fix.
         #[arg(long = "type", default_value = "Update")]
         kind: String,
-        text: String,
+        /// Optional bundle path followed by entry text, or just the entry text.
+        #[arg(required = true, num_args = 1..=2)]
+        args: Vec<String>,
     },
 }
 
@@ -93,7 +96,12 @@ pub fn run(root: &Path, cmd: LogCmd) -> Result<()> {
                 println!("… {} more; raise -n", hits.len() - n);
             }
         }
-        LogCmd::Add { kind, text } => {
+        LogCmd::Add { kind, args } => {
+            let text = match args.as_slice() {
+                [msg] => msg.as_str(),
+                [_, msg] => msg.as_str(),
+                _ => bail!("okf log add takes [bundle] <text>"),
+            };
             if text.contains('\n') {
                 bail!("a log entry is one line");
             }

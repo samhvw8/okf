@@ -180,6 +180,8 @@ enum Cmd {
         /// Append the full generated block to a hand-written index.md that has no markers yet (default: add only the missing lines).
         #[arg(long)]
         adopt: bool,
+        /// Optional bundle path (same as `--bundle`).
+        bundle: Option<PathBuf>,
     },
     /// Keyword tools: propose missing keywords from replay events.
     Keywords {
@@ -325,15 +327,25 @@ fn part_command(k: usize) -> String {
     format!("okf {} --part {k}", args.join(" "))
 }
 
+fn expand_tilde_path(s: &str) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(s)
+}
+
 fn bundle_root(opt: &Option<PathBuf>) -> Result<PathBuf> {
     match opt {
-        Some(p) => {
+        Some(raw) => {
+            let p = expand_tilde_path(&raw.to_string_lossy());
             if p.join(".okf").is_dir() {
                 Ok(p.join(".okf"))
             } else if p.is_dir() {
-                Ok(p.clone())
+                Ok(p)
             } else {
-                bail!("{} is not a folder", p.display())
+                bail!("{} is not a folder", raw.display())
             }
         }
         None => discover(&std::env::current_dir()?),
@@ -483,7 +495,23 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
         }
     } else if let Some(f) = frag {
         let f = bundle::slugify(&f);
-        let Some(si) = d.sections.iter().position(|s| s.slug == f).or_else(|| d.sections.iter().position(|s| s.slug.starts_with(&f))) else {
+        let f_alnum: String = f.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let Some(si) = d
+            .sections
+            .iter()
+            .position(|s| s.slug == f)
+            .or_else(|| d.sections.iter().position(|s| s.slug.starts_with(&f)))
+            .or_else(|| {
+                (!f_alnum.is_empty())
+                    .then(|| {
+                        d.sections.iter().position(|s| {
+                            let sa: String = s.slug.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                            sa == f_alnum || sa.starts_with(&f_alnum)
+                        })
+                    })
+                    .flatten()
+            })
+        else {
             bail!("no section #{f} in {disp}. Its sections: okf show {disp}");
         };
         let s = &d.sections[si];
@@ -978,17 +1006,24 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             return Ok(());
         }
         Cmd::Log { none, cmd } => {
-            let root = bundle_root(&cli.bundle)?;
             if let Some(reason) = none {
+                let root = bundle_root(&cli.bundle)?;
                 return log::record_none(&root, &reason);
             }
             let Some(sub) = cmd else {
                 bail!("log requires a subcommand (tail, grep, add) or --none \"<reason>\"");
             };
+            let pos_bundle = match &sub {
+                log::LogCmd::Add { args, .. } if args.len() == 2 && cli.bundle.is_none() => {
+                    Some(PathBuf::from(&args[0]))
+                }
+                _ => None,
+            };
+            let root = bundle_root(&pos_bundle.or(cli.bundle))?;
             return log::run(&root, sub);
         }
-        Cmd::Index { check, adopt } => {
-            let root = bundle_root(&cli.bundle)?;
+        Cmd::Index { check, adopt, bundle } => {
+            let root = bundle_root(&cli.bundle.or(bundle))?;
             if check {
                 let missing = index::missing_from_index(&root);
                 if missing.is_empty() {
