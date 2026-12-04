@@ -21,6 +21,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Grep|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "okf hook pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

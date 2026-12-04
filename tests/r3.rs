@@ -832,3 +832,77 @@ fn i_cli_positional_bundle_and_normalized_anchor_fallback() {
     assert!(out.status.success(), "normalized anchor fallback failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Details about vet.json."));
 }
+
+#[test]
+fn j_pre_tool_hook_reminds_tersely_on_okf_bypass_and_stays_silent_otherwise() {
+    let dir = tempdir("j-pre-tool");
+
+    // 1. Claude Edit on .okf/log.md -> short additionalContext <= 75 chars
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool"],
+        &[],
+        Some(r#"{"tool_name":"Edit","tool_input":{"file_path":".okf/log.md"}}"#),
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(msg.contains("okf log add") && msg.len() <= 75, "unexpected msg ({} chars): {msg}", msg.len());
+
+    // 2. Claude Edit on concept .md -> silent
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool"],
+        &[],
+        Some(r#"{"tool_name":"Edit","tool_input":{"file_path":".okf/design/api.md"}}"#),
+    );
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+
+    // 3. Claude Bash rg on .okf/ -> short reminder
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool"],
+        &[],
+        Some(r#"{"tool_name":"Bash","tool_input":{"command":"rg foo .okf/"}}"#),
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(msg.contains("okf find") && msg.len() <= 75, "unexpected msg: {msg}");
+
+    // 4. Claude Bash okf find | head -20 -> drop pipe reminder
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool"],
+        &[],
+        Some(r#"{"tool_name":"Bash","tool_input":{"command":"okf find foo | head -20"}}"#),
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(msg.contains("bounded") && msg.len() <= 75, "unexpected msg: {msg}");
+
+    // 5. Claude Bash git diff .okf/log.md -> silent
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool"],
+        &[],
+        Some(r#"{"tool_name":"Bash","tool_input":{"command":"git diff .okf/log.md"}}"#),
+    );
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+
+    // 6. agy --format agy run_command cat .okf/index.md -> allow + short reason
+    let out = run_okf(
+        &dir,
+        &["hook", "pre-tool", "--format", "agy"],
+        &[],
+        Some(r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"cat .okf/index.md\""}}}"#),
+    );
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["decision"].as_str(), Some("allow"));
+    let msg = v["reason"].as_str().unwrap();
+    assert!(msg.contains("okf find") && msg.len() <= 75, "unexpected agy reason: {msg}");
+}

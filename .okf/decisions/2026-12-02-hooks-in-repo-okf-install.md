@@ -16,9 +16,9 @@ The files that wire okf into an agent harness live in this repo, not in a user's
 
 | Path | What it is | Who reads it |
 |---|---|---|
-| `hooks/okf/hooks.json` | SessionStart and UserPromptSubmit | ccp (a hub hook item) |
+| `hooks/okf/hooks.json` | SessionStart, UserPromptSubmit, and PreToolUse | ccp (a hub hook item) |
 | `hooks/okf-stop/hooks.json` | Stop | ccp. A separate item, so a profile with its own stop gate can leave it out. |
-| `hooks/hooks.json` | All three events | Claude Code and Codex (the plugin's hooks) |
+| `hooks/hooks.json` | All four events | Claude Code and Codex (the plugin's hooks) |
 | `.claude-plugin/plugin.json`, `marketplace.json` | The repo is a plugin and its own marketplace. Codex reads the same two files. | `claude plugin`, `codex plugin` |
 | `skills/okf/` | The skill | ccp, the Claude Code plugin, `okf install` |
 | `plugins/agy-okf/` | `plugin.json`, `hooks.json` | agy |

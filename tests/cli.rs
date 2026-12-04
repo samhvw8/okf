@@ -1968,7 +1968,7 @@ fn every_shipped_hook_command_is_a_real_okf_hook() {
     let mut union = [a.clone(), b.clone()].concat();
     union.sort();
     assert_eq!(all, union, "hooks/hooks.json (the plugin) must hold the two ccp items' hooks");
-    assert_eq!(all, ["okf hook prompt", "okf hook session-start", "okf hook stop"]);
+    assert_eq!(all, ["okf hook pre-tool", "okf hook prompt", "okf hook session-start", "okf hook stop"]);
     for c in all.iter().chain(commands("plugins/agy-okf/hooks.json").iter()) {
         let args: Vec<&str> = c.split(' ').collect();
         assert_eq!(&args[..2], ["okf", "hook"], "{c}");

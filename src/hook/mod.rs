@@ -1,6 +1,7 @@
 //! `okf hook`: agent lifecycle hooks for Claude Code and agy (`session-start`, `stop`, `prompt`).
 //! Reads hook JSON on stdin and writes hook output on stdout.
 
+mod pre_tool;
 mod prompt;
 mod session_start;
 mod stop;
@@ -55,6 +56,12 @@ pub enum HookCmd {
         #[arg(long, value_enum, default_value_t = HookFormat::Claude)]
         format: HookFormat,
     },
+    /// PreToolUse (Claude / agy): terse reminder when bypassing okf.
+    PreTool {
+        /// Hook protocol format (claude or agy).
+        #[arg(long, value_enum, default_value_t = HookFormat::Claude)]
+        format: HookFormat,
+    },
 }
 
 /// Read the hook input from stdin and write the hook output to stdout.
@@ -69,6 +76,7 @@ pub fn run(cmd: HookCmd) -> Result<()> {
         }
         HookCmd::Stop { no_step_aside, format } => stop::run(&input, no_step_aside, format)?,
         HookCmd::Prompt { format } => prompt::run(&input, format),
+        HookCmd::PreTool { format } => pre_tool::run(&input, format),
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&out)?;
