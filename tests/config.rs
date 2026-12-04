@@ -1019,3 +1019,79 @@ fn symlink_guard_is_on_by_default_and_only_the_user_file_turns_it_off() {
     assert!(!finds(&w), "a broken user file turned the guard off");
     assert!(text(&w.run(&app, &["config"], None)).contains("symlink_guard must be true or false"));
 }
+
+fn session_start(w: &World, cwd: &Path, format: &str) -> String {
+    let payload = serde_json::json!({"session_id": "s-start", "cwd": cwd.to_string_lossy()}).to_string();
+    let o = w.run(cwd, &["hook", "session-start", "--no-step-aside", "--format", format], Some(&payload));
+    assert!(o.status.success() && err(&o).is_empty(), "session-start at {}: {}", cwd.display(), err(&o));
+    out(&o)
+}
+
+#[test]
+fn session_start_names_the_configured_scope_with_or_without_an_own_bundle() {
+    let w = World::new("start-scope");
+    let plain = w.at("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let (home, work, app) = (w.home.clone(), w.at("work"), w.at("work/app"));
+    let cwds = [&home, &plain, &work, &app];
+    // No config: what the hook printed before okf.config.toml existed.
+    let before: Vec<String> = cwds.iter().map(|c| session_start(&w, c, "claude")).collect();
+    assert!(before[0].is_empty() && before[1].is_empty(), "outside a git work tree: nothing, {before:?}");
+    assert!(before[2].contains("None exists here yet"), "{}", before[2]);
+    assert!(before[3].contains("work/app/.okf`") && !before[3].contains("search scope"), "{}", before[3]);
+
+    w.user("always = [\"~/kb\", \"~/infra/.okf\"]\n");
+    let lines = ["  - always `~/kb` [kb]\n", "  - always `~/infra/.okf` [infra]\n"];
+    for cwd in [&home, &plain, &work] {
+        let s = session_start(&w, cwd, "claude");
+        assert!(s.starts_with("<okf_docs>\n") && s.ends_with("</okf_docs>\n"), "at {}:\n{s}", cwd.display());
+        assert!(lines.iter().all(|l| s.contains(l)) && s.contains("no bundle of its own"), "at {}:\n{s}", cwd.display());
+        assert!(!s.contains("None exists here yet") && s.contains("okf find <query>"), "at {}:\n{s}", cwd.display());
+        let agy: Value = serde_json::from_str(&session_start(&w, cwd, "agy")).unwrap();
+        assert!(agy.to_string().contains("~/kb"), "agy at {}: {agy}", cwd.display());
+    }
+    // With an own bundle: the same block, one more bullet naming the other bundles, then the index.
+    let s = session_start(&w, &app, "claude");
+    let (bullet, index) = (s.find("adds these bundles").expect(&s), s.find("--- ").expect(&s));
+    assert!(bullet < index && lines.iter().all(|l| s.contains(l)), "{s}");
+    let strip = |t: &str| t.lines().filter(|l| !l.contains("adds these bundles") && !l.starts_with("  - always")).collect::<Vec<_>>().join("\n");
+    assert_eq!(strip(&s), strip(&before[3]), "only the scope lines are new");
+    // children reach the own bundle's sub-bundles, and the own bundle is never listed twice.
+    w.user("always = [\"~/work/app\"]\nchildren = 1\n");
+    let s = session_start(&w, &app, "claude");
+    assert!(s.contains("  - child `~/work/app/svc/.okf` [svc]\n") && !s.contains("always `~/work/app"), "{s}");
+    // A set that is the own bundle alone, or no set at all, prints what no config prints.
+    w.user("always = [\"~/kb\"]\n");
+    write(&app.join("okf.config.toml"), "always = false\n");
+    assert_eq!(session_start(&w, &app, "claude"), before[3]);
+    fs::remove_file(app.join("okf.config.toml")).unwrap();
+    w.user("children = 0\n");
+    let now: Vec<String> = cwds.iter().map(|c| session_start(&w, c, "claude")).collect();
+    assert_eq!(now, before, "a config with an empty set");
+    fs::remove_file(w.home.join(".config/okf.config.toml")).unwrap();
+    let now: Vec<String> = cwds.iter().map(|c| session_start(&w, c, "claude")).collect();
+    assert_eq!(now, before, "no config");
+}
+
+#[test]
+fn prompt_hook_answers_from_always_bundles_in_a_folder_with_no_bundle() {
+    let w = World::new("prompt-no-own");
+    let plain = w.at("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let (home, work) = (w.home.clone(), w.at("work"));
+    let anchored = "in kb, tell me about stripe webhook";
+    // No config: $HOME is never down-scanned, and a plain folder has nothing below it.
+    for cwd in [&home, &plain] {
+        assert!(out(&w.hook(cwd, anchored)).is_empty(), "no config at {}", cwd.display());
+    }
+    w.user("always = [\"~/kb\"]\n");
+    for cwd in [&home, &plain, &work] {
+        let h = w.hook(cwd, anchored);
+        assert!(out(&h).contains("- ~/kb/apis/stripe.md#notes") && err(&h).is_empty(), "at {}:\n{}{}", cwd.display(), out(&h), err(&h));
+        // The anchoring gate holds: an unanchored prompt injects nothing.
+        assert!(out(&w.hook(cwd, "tell me about stripe webhook")).is_empty(), "unanchored at {}", cwd.display());
+        // Every path the hook prints opens with okf show from that folder.
+        let o = w.run(cwd, &["show", "~/kb/apis/stripe.md#notes"], None);
+        assert!(o.status.success() && out(&o).contains("Stripe webhook retries"), "{}{}", out(&o), err(&o));
+    }
+}

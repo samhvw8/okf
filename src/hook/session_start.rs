@@ -1,13 +1,15 @@
 //! `okf hook session-start`: SessionStart hook for Claude Code and agy.
 //! Points the session at the project's OKF bundle, steers agents to `okf find`/`okf show`,
 //! and records a per-session baseline for `okf hook stop`.
+//! With an okf.config.toml it also names the other bundles in the folder's search scope,
+//! also when the folder has no bundle of its own (see `scope_lines`).
 
 use super::{
     HookFormat, HookInput, agy_inject_system_message, dirname, find_git_root,
     is_inside_work_tree, record_baseline, steps_aside,
 };
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_INDEX_LINES: usize = 60;
 
@@ -56,6 +58,10 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         d = up;
     }
 
+    // The other bundles okf.config.toml puts in this folder's search scope. Empty with no
+    // config, a broken nearest project file, or an own-only set: the output is then unchanged.
+    let extra = extra_bundles(&cwd, bundle.as_deref());
+
     let mut out = Vec::new();
     if let Some(bundle) = bundle {
         // Record per-session baseline (dirty files + mtimes, git HEAD) for `okf hook stop`.
@@ -70,6 +76,10 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
             )
             .as_bytes(),
         );
+        if !extra.is_empty() {
+            out.extend_from_slice(b"- okf.config.toml adds these bundles to this folder's search scope; `okf find` and the prompt hook search them too, and `okf config` prints the scope:\n");
+            out.extend_from_slice(scope_lines(&extra).as_bytes());
+        }
         let index = format!("{bundle}/index.md");
         // An index.md that is a symlink out of the bundle is not printed: it is not the bundle's text.
         let index_inside = crate::bundle::resolves_inside(&crate::bundle::canon_root(Path::new(&bundle)), Path::new(&index));
@@ -94,6 +104,10 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
             out.extend_from_slice(b"(No index.md at the bundle root.)\n");
         }
         out.extend_from_slice(b"</okf_docs>\n");
+    } else if !extra.is_empty() {
+        out.extend_from_slice(b"<okf_docs>\nProject knowledge is written as OKF (Open Knowledge Format) bundles. This folder has no bundle of its own, but okf.config.toml puts these bundles in its search scope (`okf config` prints it):\n");
+        out.extend_from_slice(scope_lines(&extra).as_bytes());
+        out.extend_from_slice(b"- Use `okf find <query>` to search them and `okf show <path#section>` with a path it prints, before grep or cat. The prompt hook searches them too.\n- okf output is already bounded: do not pipe it to head or tail.\n- When the task calls for documentation, load the `okf` skill (or run `okf guide`) first: work from the spec, not from memory of OKF.\n</okf_docs>\n");
     } else if is_inside_work_tree(&cwd, git_root.as_deref()) {
         out.extend_from_slice(NO_BUNDLE.as_bytes());
     }
@@ -106,6 +120,34 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         return Ok(agy_inject_system_message(&text));
     }
     Ok(out)
+}
+
+/// The bundles of `config::resolve` other than the one session-start found itself, as
+/// (reason, canonical root). Only a config in effect adds any: `members` is empty without one.
+fn extra_bundles(cwd: &str, own: Option<&str>) -> Vec<(&'static str, PathBuf)> {
+    let scope = crate::config::resolve(Path::new(cwd));
+    let own = own.map(|o| Path::new(o).canonicalize().unwrap_or_else(|_| PathBuf::from(o)));
+    scope
+        .members
+        .into_iter()
+        .filter(|m| m.reason != crate::config::Reason::Own && Some(&m.root) != own.as_ref())
+        .map(|m| (m.reason.as_str(), m.root))
+        .collect()
+}
+
+/// One line per bundle: reason, path (`~/...` under the home folder), and the label
+/// `okf find` puts on its hits.
+fn scope_lines(extra: &[(&'static str, PathBuf)]) -> String {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| Path::new(&h).canonicalize().ok());
+    let mut s = String::new();
+    for (reason, root) in extra {
+        let shown = match home.as_deref().and_then(|h| root.strip_prefix(h).ok()) {
+            Some(rel) => format!("~/{}", rel.display()),
+            None => root.display().to_string(),
+        };
+        s.push_str(&format!("  - {reason} `{shown}` [{}]\n", crate::config::label(root)));
+    }
+    s
 }
 
 /// `head -n N`: the bytes up to and including the Nth newline, or all of them.

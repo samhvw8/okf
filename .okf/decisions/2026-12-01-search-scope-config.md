@@ -79,7 +79,7 @@ A file is broken when it is not a regular file, is larger than 1 MB, is not vali
 
 How each command reports them:
 
-- `okf hook prompt` exits 0 and prints one line on stderr: the first error, naming its file, then `(+N more: run okf config)` when there are more. A closed stderr does not stop it. `okf hook session-start` does not read the config.
+- `okf hook prompt` exits 0 and prints one line on stderr: the first error, naming its file, then `(+N more: run okf config)` when there are more. A closed stderr does not stop it. `okf hook session-start` reads the config only to name the other bundles in the set, and prints no error (see [hooks, spec and guide](/design/hooks-spec-guide.md)).
 - `okf find` prints the same line and searches what is left.
 - `okf config` lists every error and exits 1. It takes no `--bundle`.
 
