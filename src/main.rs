@@ -24,6 +24,7 @@ mod guide;
 mod hook;
 mod spec;
 mod stale;
+mod usage;
 
 use anyhow::{Result, bail};
 use bundle::{Bundle, LoadOpts, discover, load, load_with};
@@ -448,13 +449,31 @@ fn show_target(bundle_opt: &Option<PathBuf>, target: &str) -> Result<ShowTarget>
 /// place holds a "not shown" line with the reason, and the command fails at the end.
 fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &mut Vec<u8>) -> Result<()> {
     if let [one] = targets {
-        return show_one(show_target(bundle_opt, one)?, all, false, out);
+        let st = show_target(bundle_opt, one)?;
+        let rec_root = st.root.clone();
+        let rec_path = st.path.clone();
+        show_one(st, all, false, out)?;
+        usage::record_shows(&rec_root, &[rec_path.as_str()]);
+        return Ok(());
     }
     let mut failed = 0;
+    let mut shown_by_bundle: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for t in targets {
         let mut part: Vec<u8> = Vec::new();
-        match show_target(bundle_opt, t).and_then(|st| show_one(st, all, true, &mut part)) {
-            Ok(()) => out.extend_from_slice(&part),
+        match show_target(bundle_opt, t).and_then(|st| {
+            let rec_root = st.root.clone();
+            let rec_path = st.path.clone();
+            show_one(st, all, true, &mut part)?;
+            Ok((rec_root, rec_path))
+        }) {
+            Ok((rec_root, rec_path)) => {
+                out.extend_from_slice(&part);
+                if let Some((_, rels)) = shown_by_bundle.iter_mut().find(|(r, _)| r == &rec_root) {
+                    rels.push(rec_path);
+                } else {
+                    shown_by_bundle.push((rec_root, vec![rec_path]));
+                }
+            }
             Err(e) => {
                 failed += 1;
                 writeln!(out, "── {t}: not shown ──")?;
@@ -464,6 +483,10 @@ fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &
         if out.last().is_some_and(|b| *b != b'\n') {
             out.push(b'\n');
         }
+    }
+    for (rec_root, rels) in &shown_by_bundle {
+        let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        usage::record_shows(rec_root, &refs);
     }
     if failed > 0 {
         bail!("{failed} of {} targets were not shown (see the lines marked \"not shown\")", targets.len());

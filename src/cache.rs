@@ -24,15 +24,12 @@ use rustc_hash::FxHashMap;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"OKFCACH4";
 pub const FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 104;
 const RACY_NS: i128 = 2_000_000_000;
 const SPOT_AUDIT_COUNT: usize = 3;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_ns() -> i128 {
     std::time::SystemTime::now()
@@ -60,17 +57,9 @@ pub fn schema_key() -> u64 {
     xxh64(&buf, 0x4F4B_4632)
 }
 
-pub fn cache_dir(bundle_root: &Path) -> PathBuf {
-    if let Ok(d) = std::env::var("OKF_CACHE_DIR") {
-        let trimmed = d.trim();
-        if !trimmed.is_empty() {
-            let abs = std::fs::canonicalize(bundle_root).unwrap_or_else(|_| bundle_root.to_path_buf());
-            let h = xxh64(abs.to_string_lossy().as_bytes(), 0);
-            return PathBuf::from(trimmed).join(format!("{h:016x}"));
-        }
-    }
-    bundle_root.join(".okfcache")
-}
+use crate::usage::{RerankParams, UsagePrior};
+pub(crate) use crate::usage::{atomic_write, ensure_cache_dir};
+pub use crate::usage::{cache_dir, xxh64};
 
 pub fn cache_filename(ignore: bool, include_log: bool) -> &'static str {
     match (ignore, include_log) {
@@ -84,23 +73,6 @@ pub fn cache_filename(ignore: bool, include_log: bool) -> &'static str {
 // --- XXH64 ---
 
 const P1: u64 = 0x9E37_79B1_85EB_CA87;
-const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-const P3: u64 = 0x1656_67B1_9E37_79F9;
-const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-const P5: u64 = 0x27D4_EB2F_1656_67C5;
-
-#[inline]
-fn xxh64_round(acc: u64, input: u64) -> u64 {
-    acc.wrapping_add(input.wrapping_mul(P2))
-        .rotate_left(31)
-        .wrapping_mul(P1)
-}
-
-#[inline]
-fn xxh64_merge(acc: u64, val: u64) -> u64 {
-    let v = xxh64_round(0, val);
-    (acc ^ v).wrapping_mul(P1).wrapping_add(P4)
-}
 
 #[inline]
 fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
@@ -120,69 +92,6 @@ fn rd_i128(b: &[u8], off: usize) -> Option<i128> {
 #[inline]
 fn rd_f32(b: &[u8], off: usize) -> Option<f32> {
     Some(f32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
-}
-
-#[inline]
-fn read_u64_le(b: &[u8]) -> u64 {
-    u64::from_le_bytes(b[..8].try_into().unwrap())
-}
-
-#[inline]
-fn read_u32_le(b: &[u8]) -> u32 {
-    u32::from_le_bytes(b[..4].try_into().unwrap())
-}
-
-pub fn xxh64(data: &[u8], seed: u64) -> u64 {
-    let len = data.len();
-    let mut i = 0usize;
-    let mut h: u64 = if len >= 32 {
-        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
-        let mut v2 = seed.wrapping_add(P2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(P1);
-        while i + 32 <= len {
-            v1 = xxh64_round(v1, read_u64_le(&data[i..]));
-            v2 = xxh64_round(v2, read_u64_le(&data[i + 8..]));
-            v3 = xxh64_round(v3, read_u64_le(&data[i + 16..]));
-            v4 = xxh64_round(v4, read_u64_le(&data[i + 24..]));
-            i += 32;
-        }
-        let mut h = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        h = xxh64_merge(h, v1);
-        h = xxh64_merge(h, v2);
-        h = xxh64_merge(h, v3);
-        h = xxh64_merge(h, v4);
-        h
-    } else {
-        seed.wrapping_add(P5)
-    };
-    h = h.wrapping_add(len as u64);
-    while i + 8 <= len {
-        let k1 = xxh64_round(0, read_u64_le(&data[i..]));
-        h ^= k1;
-        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-        i += 8;
-    }
-    if i + 4 <= len {
-        h ^= (read_u32_le(&data[i..]) as u64).wrapping_mul(P1);
-        h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
-        i += 4;
-    }
-    while i < len {
-        h ^= (data[i] as u64).wrapping_mul(P5);
-        h = h.rotate_left(11).wrapping_mul(P1);
-        i += 1;
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(P2);
-    h ^= h >> 29;
-    h = h.wrapping_mul(P3);
-    h ^= h >> 32;
-    h
 }
 
 // --- Binary helpers ---
@@ -342,35 +251,7 @@ fn u8_to_role(v: u8) -> Role {
     }
 }
 
-// --- Atomic write & cache dir ---
-
-pub(crate) fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let gi = dir.join(".gitignore");
-    if !gi.exists() {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".tmp.gi.{}.{}", std::process::id(), seq));
-        if std::fs::write(&tmp, "*\n").is_ok() {
-            let _ = std::fs::rename(&tmp, &gi);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn atomic_write(dir: &Path, path: &Path, bytes: &[u8]) {
-    if ensure_cache_dir(dir).is_err() {
-        return;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp.{}.{}", std::process::id(), seq));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
+// --- Audit log ---
 
 fn append_audit_log(dir: &Path, rel: &str, reason: &str) {
     let _ = ensure_cache_dir(dir);
@@ -895,6 +776,28 @@ impl LoadedCache {
         std::str::from_utf8(&self.buf[sr.rel_off..sr.rel_off + sr.rel_len]).unwrap_or("")
     }
 
+    fn find_doc_id(&self, rel: &str) -> Option<usize> {
+        let mut lo = 0usize;
+        let mut hi = self.stamps.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.doc_rel(mid).cmp(rel) {
+                std::cmp::Ordering::Equal => return Some(mid),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn default_zero_sec(&self, doc_id: usize) -> usize {
+        if self.doc_meta(doc_id).sections.is_empty() {
+            usize::MAX
+        } else {
+            0
+        }
+    }
+
     pub fn doc_meta(&self, doc_id: usize) -> CachedDocMeta {
         let sr = &self.stamps[doc_id];
         decode_doc_meta(&self.buf[sr.doc_meta_off..sr.doc_meta_off + sr.doc_meta_len])
@@ -1304,6 +1207,23 @@ impl LoadedCache {
             acc.retain(|eid, _| spec.passes_terms(|t| holders.get(t).is_some_and(|s| s.contains(eid))));
         }
         if acc.is_empty() {
+            if !spec.has_filters() && terms.len() >= crate::usage::ZERO_HIT_MIN_TERMS {
+                if let Some(usage) = UsagePrior::load(&self.root) {
+                    let mut out = Vec::new();
+                    for (rel, _) in usage.recent_fallback(limit.min(5)) {
+                        if let Some(di) = self.find_doc_id(rel) {
+                            let sr = &self.stamps[di];
+                            if !sr.is_index && !sr.is_superseded && !sr.is_deprecated {
+                                out.push(Hit { doc: di, sec: self.default_zero_sec(di), score: 0.0 });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return (out, approx);
+                }
+            }
             return (vec![], vec![]);
         }
 
@@ -1325,25 +1245,29 @@ impl LoadedCache {
         }
 
         // Apply per-doc boosts/penalties once per doc and compute base file scores.
-        let mut doc_cands: Vec<(usize, f32, Vec<(u32, usize, f32)>)> =
+        let usage = UsagePrior::load(&self.root);
+        let mut doc_cands: Vec<(usize, f32, bool, Vec<(u32, usize, f32)>)> =
             Vec::with_capacity(by_doc.len());
         for (doc_id, mut secs) in by_doc {
             let sr = &self.stamps[doc_id];
             let mut mult = 1.0f32;
+            let mut is_stem_or_exact = false;
             let rel = self.doc_rel(doc_id);
             let stem = rel.trim_end_matches(".md").to_lowercase();
+            let file_stem = stem.rsplit('/').next().unwrap_or("");
             if !name_alts.is_empty() {
-                if name_alts.iter().any(|a| {
-                    stem.rsplit('/').next() == Some(a.as_str())
-                        || stem.split('/').any(|seg| seg == a)
-                }) {
+                let stem_matched = name_alts.iter().any(|a| file_stem == a.as_str());
+                if stem_matched || name_alts.iter().any(|a| stem.split('/').any(|seg| seg == a)) {
                     mult *= NAME_BOOST;
+                }
+                if stem_matched {
+                    is_stem_or_exact = true;
                 }
             }
             if !sr.is_index && q_exact.len() >= 2 {
-                let file_stem = stem.rsplit('/').next().unwrap_or("");
                 if sr.title_exact_hash == q_exact_hash || search::norm_exact(file_stem) == q_exact {
                     mult *= EXACT_MATCH_BOOST;
+                    is_stem_or_exact = true;
                 }
             }
             if sr.is_index {
@@ -1365,38 +1289,74 @@ impl LoadedCache {
                     .then(a.0.cmp(&b.0))
             });
             let base_f = file_score_from_secs(&secs, sr.pagerank);
-            doc_cands.push((doc_id, base_f, secs));
+            doc_cands.push((doc_id, base_f, is_stem_or_exact, secs));
         }
 
-        if phrases.is_empty() && !needs_raw {
-            doc_cands.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            });
-            return (flatten_hits(doc_cands, limit, per_file), approx);
-        }
-
-        // Exact upper-bound phrase check:
-        // Sort candidates by base_f desc; hydrate only docs whose `base_f * 1.6001 >= cutoff`.
         doc_cands.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
 
-        let mut confirmed: Vec<(usize, f32, Vec<(u32, usize, f32)>)> = Vec::new();
-        let mut cutoff = 0.0f32;
-        let mut have_enough = false;
-
-        for (doc_id, base_f, mut secs) in doc_cands {
-            if have_enough && base_f * (PHRASE_BOOST + 0.0001) < cutoff {
-                break;
+        if phrases.is_empty() && !needs_raw {
+            if let Some(u) = &usage {
+                if let Some(&(top_doc, top_lex, top_named, _)) = doc_cands.first() {
+                    let _ = top_doc;
+                    let second_lex = doc_cands.get(1).map(|&(_, s, _, _)| s).unwrap_or(0.0);
+                    let denom = top_lex.max(1e-6);
+                    let anchors: Vec<(&str, f32)> = doc_cands
+                        .iter()
+                        .take(3)
+                        .enumerate()
+                        .map(|(i, &(d, s, _, _))| (self.doc_rel(d), (s / denom) / ((i + 1) as f32)))
+                        .collect();
+                    let ctx = u.prepare_rerank(
+                        &anchors,
+                        RerankParams {
+                            top_lex_score: top_lex,
+                            second_lex_score: second_lex,
+                            raw_word_count: crate::usage::raw_query_words(q),
+                            idf_sum,
+                            top_has_name_or_exact: top_named,
+                        },
+                    );
+                    for (doc_id, f, _, _) in &mut doc_cands {
+                        let sr = &self.stamps[*doc_id];
+                        let suppressed = sr.is_index || sr.is_superseded;
+                        *f = ctx.score_doc(self.doc_rel(*doc_id), *f, suppressed);
+                    }
+                    if !spec.has_filters() {
+                        let present: rustc_hash::FxHashSet<usize> = doc_cands.iter().map(|(d, _, _, _)| *d).collect();
+                        for (rel, z_score) in ctx.zero_lex_candidates() {
+                            if let Some(di) = self.find_doc_id(rel) {
+                                if present.contains(&di) {
+                                    continue;
+                                }
+                                let sr = &self.stamps[di];
+                                if sr.is_index || sr.is_superseded || sr.is_deprecated {
+                                    continue;
+                                }
+                                let sec = self.default_zero_sec(di);
+                                doc_cands.push((di, z_score, false, vec![(u32::MAX, sec, 0.0)]));
+                            }
+                        }
+                    }
+                    doc_cands.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(a.0.cmp(&b.0))
+                    });
+                }
             }
+            let flat: Vec<(usize, f32, Vec<(u32, usize, f32)>)> =
+                doc_cands.into_iter().map(|(d, f, _, s)| (d, f, s)).collect();
+            return (flatten_hits(flat, limit, per_file), approx);
+        }
+
+        let hydrate_one = |doc_id: usize, mut secs: Vec<(u32, usize, f32)>| -> Option<(f32, Vec<(u32, usize, f32)>)> {
             let hydrated = self.hydrate_doc(doc_id);
             if needs_raw && hydrated.is_none() {
-                // A phrase filter cannot be checked on a file that is gone: it is no hit.
-                continue;
+                return None;
             }
             if let Some(d) = hydrated {
                 let mut boosted = false;
@@ -1433,7 +1393,7 @@ impl LoadedCache {
                 if !failed.is_empty() {
                     secs.retain(|(eid, _, _)| !failed.contains(eid));
                     if secs.is_empty() {
-                        continue;
+                        return None;
                     }
                 }
                 if boosted {
@@ -1445,16 +1405,152 @@ impl LoadedCache {
                 }
             }
             let exact_f = file_score_from_secs(&secs, self.stamps[doc_id].pagerank);
-            // Insert into sorted `confirmed` in O(K) instead of re-sorting O(K log K).
+            Some((exact_f, secs))
+        };
+
+        let Some(u) = &usage else {
+            // Exact upper-bound phrase check (unchanged static path when no usage.log exists).
+            let mut confirmed: Vec<(usize, f32, Vec<(u32, usize, f32)>)> = Vec::new();
+            let mut cutoff = 0.0f32;
+            let mut have_enough = false;
+
+            for (doc_id, base_f, _, secs) in doc_cands {
+                if have_enough && base_f * (PHRASE_BOOST + 0.0001) < cutoff {
+                    break;
+                }
+                let Some((exact_f, secs)) = hydrate_one(doc_id, secs) else {
+                    continue;
+                };
+                let pos = confirmed
+                    .binary_search_by(|item| {
+                        exact_f
+                            .partial_cmp(&item.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(item.0.cmp(&doc_id))
+                    })
+                    .unwrap_or_else(|p| p);
+                confirmed.insert(pos, (doc_id, exact_f, secs));
+                let mut total_hits = 0usize;
+                for (_, fscore, sc) in &confirmed {
+                    total_hits += sc.len().min(per_file);
+                    if total_hits >= limit {
+                        have_enough = true;
+                        cutoff = *fscore;
+                        break;
+                    }
+                }
+            }
+            return (flatten_hits(confirmed, limit, per_file), approx);
+        };
+
+        // Two-phase exact upper-bound phrase check with usage prior:
+        // Phase A: confirm exact top-3 lexical docs to pin top_lex_score and co-access anchors.
+        let mut hydrated_map: FxHashMap<usize, Option<(f32, Vec<(u32, usize, f32)>)>> = FxHashMap::default();
+        let mut lex_top: Vec<(usize, f32, bool)> = Vec::new();
+        for (doc_id, base_f, is_named, secs) in &doc_cands {
+            if lex_top.len() >= 3 && base_f * (PHRASE_BOOST + 0.0001) < lex_top[2].1 {
+                break;
+            }
+            let res = hydrate_one(*doc_id, secs.clone());
+            if let Some((exact_f, _)) = &res {
+                let pos = lex_top
+                    .binary_search_by(|item| {
+                        exact_f
+                            .partial_cmp(&item.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(item.0.cmp(doc_id))
+                    })
+                    .unwrap_or_else(|p| p);
+                lex_top.insert(pos, (*doc_id, *exact_f, *is_named));
+            }
+            hydrated_map.insert(*doc_id, res);
+        }
+        let Some(&(_, top_lex, top_named)) = lex_top.first() else {
+            return (vec![], approx);
+        };
+        let second_lex = lex_top.get(1).map(|&(_, s, _)| s).unwrap_or(0.0);
+        let denom = top_lex.max(1e-6);
+        let anchors: Vec<(&str, f32)> = lex_top
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, &(d, s, _))| (self.doc_rel(d), (s / denom) / ((i + 1) as f32)))
+            .collect();
+        let ctx = u.prepare_rerank(
+            &anchors,
+            RerankParams {
+                top_lex_score: top_lex,
+                second_lex_score: second_lex,
+                raw_word_count: crate::usage::raw_query_words(q),
+                idf_sum,
+                top_has_name_or_exact: top_named,
+            },
+        );
+
+        // Phase B: sort by exact upper bound under usage prior and hydrate only candidates >= cutoff.
+        let mut present: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        let mut ranked_cands: Vec<(usize, f32, bool, Vec<(u32, usize, f32)>)> = Vec::with_capacity(doc_cands.len());
+        for (doc_id, base_f, _, secs) in doc_cands {
+            present.insert(doc_id);
+            let sr = &self.stamps[doc_id];
+            let suppressed = sr.is_index || sr.is_superseded;
+            if let Some(cached_opt) = hydrated_map.remove(&doc_id) {
+                if let Some((exact_f, exact_secs)) = cached_opt {
+                    let exact_final = ctx.score_doc(self.doc_rel(doc_id), exact_f, suppressed);
+                    ranked_cands.push((doc_id, exact_final, true, exact_secs));
+                }
+            } else {
+                let ub = ctx.score_doc(self.doc_rel(doc_id), base_f * (PHRASE_BOOST + 0.0001), suppressed);
+                ranked_cands.push((doc_id, ub, false, secs));
+            }
+        }
+        if !spec.has_filters() {
+            for (rel, z_score) in ctx.zero_lex_candidates() {
+                if let Some(di) = self.find_doc_id(rel) {
+                    if present.contains(&di) {
+                        continue;
+                    }
+                    let sr = &self.stamps[di];
+                    if sr.is_index || sr.is_superseded || sr.is_deprecated {
+                        continue;
+                    }
+                    let sec = self.default_zero_sec(di);
+                    ranked_cands.push((di, z_score, true, vec![(u32::MAX, sec, 0.0)]));
+                }
+            }
+        }
+        ranked_cands.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+
+        let mut confirmed: Vec<(usize, f32, Vec<(u32, usize, f32)>)> = Vec::new();
+        let mut cutoff = 0.0f32;
+        let mut have_enough = false;
+        for (doc_id, score_or_ub, already_exact, secs) in ranked_cands {
+            if have_enough && score_or_ub < cutoff {
+                break;
+            }
+            let (exact_final, exact_secs) = if already_exact {
+                (score_or_ub, secs)
+            } else {
+                let Some((exact_f, exact_secs)) = hydrate_one(doc_id, secs) else {
+                    continue;
+                };
+                let sr = &self.stamps[doc_id];
+                let suppressed = sr.is_index || sr.is_superseded;
+                (ctx.score_doc(self.doc_rel(doc_id), exact_f, suppressed), exact_secs)
+            };
             let pos = confirmed
                 .binary_search_by(|item| {
-                    exact_f
+                    exact_final
                         .partial_cmp(&item.1)
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then(item.0.cmp(&doc_id))
                 })
                 .unwrap_or_else(|p| p);
-            confirmed.insert(pos, (doc_id, exact_f, secs));
+            confirmed.insert(pos, (doc_id, exact_final, exact_secs));
             let mut total_hits = 0usize;
             for (_, fscore, sc) in &confirmed {
                 total_hits += sc.len().min(per_file);

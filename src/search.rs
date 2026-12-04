@@ -3,6 +3,7 @@
 
 use crate::bundle::{Bundle, Doc, Section};
 use crate::graph::{Graph, Role};
+use crate::usage::{RerankParams, UsagePrior};
 use rayon::prelude::*;
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::FxHashMap;
@@ -1091,6 +1092,27 @@ impl Index {
         }
         let _ = (&plans, idf_sum);
         if hits.is_empty() {
+            if !filtered && terms.len() >= crate::usage::ZERO_HIT_MIN_TERMS {
+                if let Some(usage) = UsagePrior::load(&b.root) {
+                    let mut out = Vec::new();
+                    for (rel, _) in usage.recent_fallback(limit.min(5)) {
+                        if let Ok(di) = b.docs.binary_search_by(|d| d.rel.as_str().cmp(rel)) {
+                            let d = &b.docs[di];
+                            if !d.is_index
+                                && !d.meta.is_superseded()
+                                && !d.meta.status.eq_ignore_ascii_case("deprecated")
+                            {
+                                let sec = if d.sections.is_empty() { usize::MAX } else { 0 };
+                                out.push(Hit { doc: di, sec, score: 0.0 });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return (out, approx);
+                }
+            }
             return (vec![], vec![]);
         }
 
@@ -1115,6 +1137,7 @@ impl Index {
             .filter(|a| a.len() >= 3)
             .collect();
         let q_exact = norm_exact(q);
+        let mut doc_named_or_exact: FxHashMap<usize, bool> = FxHashMap::default();
         for h in &mut hits {
             let e = self.entries.iter().find(|en| en.doc == h.doc && en.sec == h.sec).expect("entry exists");
             if !phrases.is_empty() {
@@ -1128,16 +1151,25 @@ impl Index {
                 }
             }
             let d = &b.docs[e.doc];
+            let mut is_stem_or_exact = false;
             // The query names this file: its stem or a folder in its path.
             let stem = d.rel.trim_end_matches(".md").to_lowercase();
-            if name_alts.iter().any(|a| stem.rsplit('/').next() == Some(a.as_str()) || stem.split('/').any(|seg| seg == a)) {
+            let file_stem = stem.rsplit('/').next().unwrap_or("");
+            let stem_matched = name_alts.iter().any(|a| file_stem == a.as_str());
+            if stem_matched || name_alts.iter().any(|a| stem.split('/').any(|seg| seg == a)) {
                 h.score *= NAME_BOOST;
             }
+            if stem_matched {
+                is_stem_or_exact = true;
+            }
             if !d.is_index && q_exact.len() >= 2 {
-                let file_stem = stem.rsplit('/').next().unwrap_or("");
                 if norm_exact(&d.meta.title) == q_exact || norm_exact(file_stem) == q_exact {
                     h.score *= EXACT_MATCH_BOOST;
+                    is_stem_or_exact = true;
                 }
+            }
+            if is_stem_or_exact {
+                doc_named_or_exact.insert(e.doc, true);
             }
             if d.is_index {
                 h.score *= INDEX_PENALTY;
@@ -1157,6 +1189,58 @@ impl Index {
         }
         for (d, v) in fscore.iter_mut() {
             v.0 *= self.graph.rank[*d].clamp(0.25, 8.0).powf(PR_ALPHA);
+        }
+        if let Some(usage) = UsagePrior::load(&b.root) {
+            let mut lex_order: Vec<(usize, f32)> = fscore.iter().map(|(&d, &(s, _))| (d, s)).collect();
+            lex_order.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            if let Some(&(top_doc, top_lex)) = lex_order.first() {
+                let second_lex = lex_order.get(1).map(|&(_, s)| s).unwrap_or(0.0);
+                let denom = top_lex.max(1e-6);
+                let anchors: Vec<(&str, f32)> = lex_order
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(i, &(d, s))| (b.docs[d].rel.as_str(), (s / denom) / ((i + 1) as f32)))
+                    .collect();
+                let ctx = usage.prepare_rerank(
+                    &anchors,
+                    RerankParams {
+                        top_lex_score: top_lex,
+                        second_lex_score: second_lex,
+                        raw_word_count: crate::usage::raw_query_words(q),
+                        idf_sum,
+                        top_has_name_or_exact: doc_named_or_exact.contains_key(&top_doc),
+                    },
+                );
+                for (d, v) in fscore.iter_mut() {
+                    let doc = &b.docs[*d];
+                    let suppressed = doc.is_index || doc.meta.is_superseded();
+                    v.0 = ctx.score_doc(&doc.rel, v.0, suppressed);
+                }
+                if !filtered {
+                    for (rel, z_score) in ctx.zero_lex_candidates() {
+                        if let Ok(di) = b.docs.binary_search_by(|d| d.rel.as_str().cmp(rel)) {
+                            if fscore.contains_key(&di) {
+                                continue;
+                            }
+                            let doc = &b.docs[di];
+                            if doc.is_index
+                                || doc.meta.is_superseded()
+                                || doc.meta.status.eq_ignore_ascii_case("deprecated")
+                            {
+                                continue;
+                            }
+                            let sec = if doc.sections.is_empty() { usize::MAX } else { 0 };
+                            fscore.insert(di, (z_score, 1));
+                            hits.push(Hit { doc: di, sec, score: 0.0 });
+                        }
+                    }
+                }
+            }
         }
         hits.sort_by(|a, b| {
             let fa = fscore[&a.doc].0; let fb = fscore[&b.doc].0;
