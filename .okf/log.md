@@ -3,6 +3,7 @@
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
 ## 2026-12-04
+* 18:30 **Update**: Added CJK/Hangul bigram tokenization (`OKFCACH4`) and OOV-only diacritic/prefix/DL1/substring fallback in `okf find` (off in `okf hook prompt` and `okf batch` to preserve held-out scores and prompt-hook silence)
 * 16:16 **Update**: okf hook prompt names a concept at most once per session (reset on compaction) and is silent on prompts made only of conversation words; held-out repeats 1,174 -> 0, fixture silence 0.921 -> 0.934, gold-hit 0.4048 -> 0.4029 (one conversation-only event); a stricter topic gate waits for an owner decision — [chatter-gate result](/results/2026-12-04-prompt-hook-chatter-gate.md), [hooks, spec and guide](/design/hooks-spec-guide.md)
 * 16:13 **Update**: Added ultra-short PreToolUse hook (okf hook pre-tool) wired into hooks.json and plugins/agy-okf/hooks.json
 * 11:39 **Update**: okf hook session-start names the other bundles okf.config.toml puts in the search scope (always, also, children), also in a folder with no .okf/; no config keeps the old bytes. Tests in tests/config.rs cover session-start and the prompt hook at $HOME, a plain folder and a git work tree. See [hooks, spec and guide](/design/hooks-spec-guide.md).

@@ -601,22 +601,57 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
 }
 
 /// The hits of one cached bundle: a parsed `--query`, else the query with its context, else
-/// the phrasings merged.
-fn cached_hits(loaded: &cache::LoadedCache, queries: &[String], context: Option<&str>, spec: Option<&search::QuerySpec>, limit: usize) -> Vec<search::Hit> {
+/// the phrasings merged. Uses OOV-only fuzzy/subword fallback (`okf find` only).
+fn cached_hits(
+    loaded: &cache::LoadedCache,
+    queries: &[String],
+    context: Option<&str>,
+    spec: Option<&search::QuerySpec>,
+    limit: usize,
+) -> (Vec<search::Hit>, Vec<(String, Vec<String>)>) {
     match (spec, context) {
-        (Some(s), _) => loaded.search_spec(s, limit, 2),
-        (None, Some(_)) if queries.len() == 1 => loaded.search_with_context(&queries[0], context, limit, 2),
-        _ => loaded.search_many(queries, limit, 2),
+        (Some(s), _) => loaded.search_spec_fuzzy(s, limit, 2),
+        (None, Some(_)) if queries.len() == 1 => loaded.search_with_context_fuzzy(&queries[0], context, limit, 2),
+        _ => loaded.search_many_fuzzy(queries, limit, 2),
     }
 }
 
 /// `cached_hits` for a bundle indexed in memory.
-fn index_hits(ix: &Index, b: &Bundle, queries: &[String], context: Option<&str>, spec: Option<&search::QuerySpec>, limit: usize) -> Vec<search::Hit> {
+fn index_hits(
+    ix: &Index,
+    b: &Bundle,
+    queries: &[String],
+    context: Option<&str>,
+    spec: Option<&search::QuerySpec>,
+    limit: usize,
+) -> (Vec<search::Hit>, Vec<(String, Vec<String>)>) {
     match (spec, context) {
-        (Some(s), _) => ix.search_spec(b, s, limit, 2),
-        (None, Some(_)) if queries.len() == 1 => ix.search_with_context(b, &queries[0], context, limit, 2),
-        _ => ix.search_many(b, queries, limit, 2),
+        (Some(s), _) => ix.search_spec_fuzzy(b, s, limit, 2),
+        (None, Some(_)) if queries.len() == 1 => ix.search_with_context_fuzzy(b, &queries[0], context, limit, 2),
+        _ => ix.search_many_fuzzy(b, queries, limit, 2),
     }
+}
+
+fn filter_unmatched(words: Vec<String>, approx: &[(String, Vec<String>)]) -> Vec<String> {
+    if approx.is_empty() {
+        return words;
+    }
+    let tok = search::Tokenizer::new();
+    words
+        .into_iter()
+        .filter(|w| !tok.query_terms(w).iter().any(|t| approx.iter().any(|(qt, _)| qt == t)))
+        .collect()
+}
+
+fn approx_note(approx: &[(String, Vec<String>)], out: &mut Vec<u8>) -> Result<()> {
+    if !approx.is_empty() {
+        let parts: Vec<String> = approx
+            .iter()
+            .map(|(q, ms)| format!("{q:?} -> {}", ms.join(", ")))
+            .collect();
+        writeln!(out, "Matched approx: {}", parts.join("; "))?;
+    }
+    Ok(())
 }
 
 /// Under a "No match" line of `okf find --query`: the filters, because one of them may be
@@ -649,7 +684,7 @@ fn find_log_fallback(
         }
     }
     let ix = Index::build(&b, true, Some(&build_qs));
-    let hits = index_hits(&ix, &b, queries, context, spec, limit);
+    let (hits, _) = index_hits(&ix, &b, queries, context, spec, limit);
     let hits: Vec<search::Hit> = hits.into_iter().filter(|h| b.docs[h.doc].is_log).collect();
     let Some(top) = hits.first() else {
         return Ok(false);
@@ -803,8 +838,8 @@ fn find_multi_bundle(
         line_text: String,
     }
 
-    // Per bundle: its hits, and the query words it holds nowhere (None when it did not load).
-    let per_bundle: Vec<(Vec<MultiHit>, Option<Vec<String>>)> = bundles
+    // Per bundle: its hits, unmatched query words, and approx matches (None when it did not load).
+    let per_bundle: Vec<(Vec<MultiHit>, Option<Vec<String>>, Vec<(String, Vec<String>)>)> = bundles
         .par_iter()
         .map(|root| {
             let label = config::label(root);
@@ -820,15 +855,15 @@ fn find_multi_bundle(
             if let (Some(sc), true) = (scope, cache::cache_enabled()) {
                 let search = |loaded: &cache::LoadedCache| cached_hits(loaded, queries, sc.context, spec, limit);
                 let Ok(mut loaded) = cache::LoadedCache::open_or_build(root, opts, log) else {
-                    return (Vec::new(), None);
+                    return (Vec::new(), None, Vec::new());
                 };
-                let mut hits = search(&loaded);
+                let (mut hits, mut approx) = search(&loaded);
                 if !loaded.verify_shown(&hits, &[]) {
                     let Ok(again) = cache::LoadedCache::open_or_build(root, opts, log) else {
-                        return (Vec::new(), None);
+                        return (Vec::new(), None, Vec::new());
                     };
                     loaded = again;
-                    hits = search(&loaded);
+                    (hits, approx) = search(&loaded);
                 }
                 let size_norm = (loaded.entry_count() as f32).ln().max(2.0);
                 let mut hydrated: std::collections::HashMap<usize, bundle::Doc> = std::collections::HashMap::new();
@@ -853,14 +888,17 @@ fn find_multi_bundle(
                         }
                     })
                     .collect();
-                return (mh, Some(unmatched));
+                return (mh, Some(unmatched), approx);
             }
 
             let Ok(b) = load_with(root, opts) else {
-                return (Vec::new(), None);
+                return (Vec::new(), None, Vec::new());
             };
-            let ix = Index::build(&b, log, Some(queries));
-            let hits = index_hits(&ix, &b, queries, None, spec, limit);
+            let mut ix = Index::build(&b, log, Some(queries));
+            if !ix.unmatched_words(&q).is_empty() {
+                ix = Index::build(&b, log, None);
+            }
+            let (hits, approx) = index_hits(&ix, &b, queries, None, spec, limit);
             let size_norm = (ix.n_entries() as f32).ln().max(2.0);
             let unmatched = ix.unmatched_words(&q);
             let mh: Vec<MultiHit> = hits.into_iter()
@@ -884,19 +922,33 @@ fn find_multi_bundle(
                     }
                 })
                 .collect();
-            (mh, Some(unmatched))
+            (mh, Some(unmatched), approx)
         })
         .collect();
 
     // A word is unmatched when no loaded bundle holds it.
     let mut unmatched: Option<Vec<String>> = None;
-    for u in per_bundle.iter().filter_map(|(_, u)| u.as_ref()) {
+    for u in per_bundle.iter().filter_map(|(_, u, _)| u.as_ref()) {
         unmatched = Some(match unmatched {
             None => u.clone(),
             Some(prev) => prev.into_iter().filter(|w| u.contains(w)).collect(),
         });
     }
-    let mut all_hits: Vec<MultiHit> = per_bundle.into_iter().flat_map(|(h, _)| h).collect();
+    let mut all_approx: Vec<(String, Vec<String>)> = Vec::new();
+    for (_, _, ba) in &per_bundle {
+        for (qt, ms) in ba {
+            if let Some((_, existing)) = all_approx.iter_mut().find(|(x, _)| x == qt) {
+                for m in ms {
+                    if !existing.contains(m) {
+                        existing.push(m.clone());
+                    }
+                }
+            } else {
+                all_approx.push((qt.clone(), ms.clone()));
+            }
+        }
+    }
+    let mut all_hits: Vec<MultiHit> = per_bundle.into_iter().flat_map(|(h, _, _)| h).collect();
     all_hits.sort_by(|a, b| {
         b.norm_score
             .partial_cmp(&a.norm_score)
@@ -943,7 +995,8 @@ fn find_multi_bundle(
         for h in &shown {
             writeln!(out, "{}", h.line_text)?;
         }
-        unmatched_note(&unmatched.unwrap_or_default(), out)?;
+        approx_note(&all_approx, out)?;
+        unmatched_note(&filter_unmatched(unmatched.unwrap_or_default(), &all_approx), out)?;
         let top = &shown[0];
         let target = if !top.slug.is_empty() {
             format!("{}#{}", top.rel, top.slug)
@@ -1096,11 +1149,11 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             let opts = LoadOpts { ignore: !all, count_ignored: false };
             if cache::cache_enabled() {
                 let mut loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                let mut hits = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
+                let (mut hits, mut approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
                 let mut rel = loaded.related(&hits, 3, 3);
                 if !loaded.verify_shown(&hits, &rel) {
                     loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                    hits = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
+                    (hits, approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
                     rel = loaded.related(&hits, 3, 3);
                 }
                 if json {
@@ -1131,7 +1184,8 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                             writeln!(out, "  {}  {}", loaded.doc_rel(d), dm.meta.title)?;
                         }
                     }
-                    unmatched_note(&loaded.unmatched_words(&q), out)?;
+                    approx_note(&approx, out)?;
+                    unmatched_note(&filter_unmatched(loaded.unmatched_words(&q), &approx), out)?;
                     let top = &hits[0];
                     let d = &hydrated[&top.doc];
                     let target = match d.sections.get(top.sec) {
@@ -1148,8 +1202,11 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         build_qs.push(c.clone());
                     }
                 }
-                let ix = Index::build(&b, log, Some(&build_qs));
-                let hits = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit);
+                let mut ix = Index::build(&b, log, Some(&build_qs));
+                if !ix.unmatched_words(&q).is_empty() {
+                    ix = Index::build(&b, log, None);
+                }
+                let (hits, approx) = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit);
                 if json {
                     let v: Vec<_> = hits
                         .iter()
@@ -1178,7 +1235,8 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                             writeln!(out, "  {}  {}", d.rel, d.meta.title)?;
                         }
                     }
-                    unmatched_note(&ix.unmatched_words(&q), out)?;
+                    approx_note(&approx, out)?;
+                    unmatched_note(&filter_unmatched(ix.unmatched_words(&q), &approx), out)?;
                     let top = &hits[0];
                     let d = &b.docs[top.doc];
                     let target = match d.sections.get(top.sec) {

@@ -84,6 +84,61 @@ pub fn fold_diacritics(s: &str) -> String {
     out
 }
 
+/// True for CJK Unified Ideographs, Japanese Kana, and Korean Hangul characters.
+pub(crate) fn is_cjk_or_hangul(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF   // Hangul Jamo
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3130..=0x318F // Hangul Compatibility Jamo
+        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7A3 // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
+pub(crate) const PREFIX_MIN_LEN: usize = 4;
+pub(crate) const PREFIX_CAP: usize = 5;
+pub(crate) const PREFIX_WEIGHT: f32 = 0.6;
+pub(crate) const DL1_MIN_LEN: usize = 5;
+pub(crate) const DL1_CAP: usize = 3;
+pub(crate) const DL1_WEIGHT: f32 = 0.5;
+pub(crate) const SUBSTR_MIN_LEN: usize = 5;
+pub(crate) const SUBSTR_CAP: usize = 5;
+pub(crate) const SUBSTR_WEIGHT: f32 = 0.4;
+
+/// True when ASCII terms `a` and `b` are within Damerau-Levenshtein distance 1
+/// (1 substitution, 1 adjacent transposition, or 1 insertion/deletion; `a != b`).
+pub(crate) fn damerau_levenshtein_le1(a: &str, b: &str) -> bool {
+    if !a.is_ascii() || !b.is_ascii() {
+        return false;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (la, lb) = (ab.len(), bb.len());
+    if la.abs_diff(lb) > 1 || ab == bb {
+        return false;
+    }
+    if la == lb {
+        let mut i = 0;
+        while i < la && ab[i] == bb[i] {
+            i += 1;
+        }
+        if i + 1 < la && ab[i] == bb[i + 1] && ab[i + 1] == bb[i] {
+            return ab[i + 2..] == bb[i + 2..];
+        }
+        return ab[i + 1..] == bb[i + 1..];
+    }
+    let (short, long) = if la < lb { (ab, bb) } else { (bb, ab) };
+    let mut i = 0;
+    while i < short.len() && short[i] == long[i] {
+        i += 1;
+    }
+    short[i..] == long[i + 1..]
+}
+
 pub struct Tokenizer {
     stem: Stemmer,
     /// Stems already computed: prose repeats words, and stemming dominates the build.
@@ -122,6 +177,22 @@ impl Tokenizer {
         self.tokens_inner(text, false)
     }
 
+    /// Diacritic-folded (and ASCII-stemmed when alphabetic) fallback for a non-ASCII query term.
+    pub(crate) fn folded_fallback(&self, term: &str) -> Option<String> {
+        if term.is_ascii() {
+            return None;
+        }
+        let f = fold_diacritics(term);
+        if f.is_empty() || f == term || STOP.contains(&f.as_str()) {
+            return None;
+        }
+        if f.chars().all(|c| c.is_ascii_alphabetic()) {
+            Some(self.stem_ascii(&f))
+        } else {
+            Some(f)
+        }
+    }
+
     fn tokens_inner(&self, text: &str, emit_folded: bool) -> Vec<String> {
         let mut out = Vec::new();
         for raw in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
@@ -143,7 +214,24 @@ impl Tokenizer {
             }
             for p in parts {
                 let p = p.to_lowercase();
-                if p.is_empty() || STOP.contains(&p.as_str()) {
+                if p.is_empty() {
+                    continue;
+                }
+                if p.chars().all(is_cjk_or_hangul) {
+                    let cs: Vec<char> = p.chars().collect();
+                    if cs.len() == 1 {
+                        out.push(p);
+                    } else {
+                        for w in cs.windows(2) {
+                            let mut bg = String::with_capacity(6);
+                            bg.push(w[0]);
+                            bg.push(w[1]);
+                            out.push(bg);
+                        }
+                    }
+                    continue;
+                }
+                if STOP.contains(&p.as_str()) {
                     continue;
                 }
                 if p.chars().count() == 1 && !p.chars().all(|c| c.is_ascii_digit()) {
@@ -189,7 +277,15 @@ impl Tokenizer {
             }
             for p in parts {
                 let p = p.to_lowercase();
-                if p.is_empty() || STOP.contains(&p.as_str()) {
+                if p.is_empty() {
+                    continue;
+                }
+                if p.chars().all(is_cjk_or_hangul) {
+                    let c_len = p.chars().count();
+                    n += if c_len == 1 { 1 } else { c_len - 1 };
+                    continue;
+                }
+                if STOP.contains(&p.as_str()) {
                     continue;
                 }
                 if p.chars().count() == 1 && !p.chars().all(|c| c.is_ascii_digit()) {
@@ -266,7 +362,8 @@ fn split_word(w: &str) -> SmallVec<[String; 4]> {
         for i in 0..cs.len() {
             let c = cs[i];
             let boundary = i > 0
-                && ((c.is_uppercase() && cs[i - 1].is_lowercase())
+                && ((is_cjk_or_hangul(c) != is_cjk_or_hangul(cs[i - 1]))
+                    || (c.is_uppercase() && cs[i - 1].is_lowercase())
                     || (c.is_uppercase() && i + 1 < cs.len() && cs[i + 1].is_lowercase() && cs[i - 1].is_uppercase()));
             if boundary && !cur.is_empty() {
                 parts.push(std::mem::take(&mut cur));
@@ -452,6 +549,7 @@ fn holds(toks: &[String], has: &impl Fn(&str) -> bool) -> bool {
     match toks {
         [] => false,
         [t] => has(t),
+        _ if toks.iter().all(|t| t.chars().all(is_cjk_or_hangul)) => toks.iter().all(|t| has(t)),
         _ => {
             let joined = toks.iter().max_by_key(|t| t.chars().count()).expect("not empty");
             has(joined) || toks.iter().filter(|t| *t != joined).all(|t| has(t))
@@ -637,7 +735,10 @@ pub fn snippet_with_tok(tok: &Tokenizer, d: &Doc, s: Option<&Section>, q: &str, 
             continue;
         }
         let lt = tok.tokens(l);
-        let n = terms.iter().filter(|t| lt.contains(t)).count();
+        let n = terms
+            .iter()
+            .filter(|t| lt.contains(t) || tok.folded_fallback(t).is_some_and(|f| lt.contains(&f)))
+            .count();
         if n > best.0 || best.1.is_empty() {
             best = (n, l.to_string());
         }
@@ -783,7 +884,74 @@ impl Index {
 
     /// The query words that no indexed entry holds (see `unmatched_words`).
     pub fn unmatched_words(&self, q: &str) -> Vec<String> {
-        unmatched_words(&self.tok, q, |t| self.df.get(t).is_some_and(|n| *n > 0))
+        unmatched_words(&self.tok, q, |t| self.resolve_term(t).is_some())
+    }
+
+    fn resolve_term<'a>(&'a self, t: &'a str) -> Option<(String, usize)> {
+        let df = *self.df.get(t)?;
+        (df > 0).then(|| (t.to_string(), df))
+    }
+
+    fn expand_oov(&self, term: &str, allow_substr: bool) -> Vec<(String, usize, f32)> {
+        if !term.is_ascii() {
+            if let Some(fb) = self.tok.folded_fallback(term) {
+                if let Some(&df) = self.df.get(&fb) {
+                    if df > 0 {
+                        return vec![(fb, df, 0.7)];
+                    }
+                }
+            }
+            return Vec::new();
+        }
+        let mut selected: Vec<(String, usize, f32)> = Vec::new();
+        if term.len() >= PREFIX_MIN_LEN {
+            let mut prefs: Vec<(String, usize)> = self
+                .df
+                .iter()
+                .filter(|(c, df)| **df > 0 && c.starts_with(term) && *c != term)
+                .map(|(c, df)| (c.clone(), *df))
+                .collect();
+            prefs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+            for (c, df) in prefs.into_iter().take(PREFIX_CAP) {
+                selected.push((c, df, PREFIX_WEIGHT));
+            }
+        }
+        if term.len() >= DL1_MIN_LEN {
+            let mut typs: Vec<(String, usize)> = self
+                .df
+                .iter()
+                .filter(|(c, df)| {
+                    **df > 0
+                        && c.len().abs_diff(term.len()) <= 1
+                        && !selected.iter().any(|(s, _, _)| s == *c)
+                        && damerau_levenshtein_le1(term, c)
+                })
+                .map(|(c, df)| (c.clone(), *df))
+                .collect();
+            typs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.len().cmp(&b.0.len())).then(a.0.cmp(&b.0)));
+            for (c, df) in typs.into_iter().take(DL1_CAP) {
+                selected.push((c, df, DL1_WEIGHT));
+            }
+        }
+        if allow_substr && term.len() >= SUBSTR_MIN_LEN {
+            let mut subs: Vec<(String, usize)> = self
+                .df
+                .iter()
+                .filter(|(c, df)| {
+                    **df > 0
+                        && c.len() > term.len()
+                        && c.is_ascii()
+                        && c.contains(term)
+                        && !selected.iter().any(|(s, _, _)| s == *c)
+                })
+                .map(|(c, df)| (c.clone(), *df))
+                .collect();
+            subs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+            for (c, df) in subs.into_iter().take(SUBSTR_CAP) {
+                selected.push((c, df, SUBSTR_WEIGHT));
+            }
+        }
+        selected
     }
 
     pub fn search(&self, b: &Bundle, q: &str, limit: usize, per_file: usize) -> Vec<Hit> {
@@ -794,21 +962,138 @@ impl Index {
     /// in the coverage factor), and an entry that fails a filter is not a hit. A plain spec
     /// (weight 1.0, no filter) gives the same floats as before.
     pub fn search_spec(&self, b: &Bundle, spec: &QuerySpec, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_spec_with_mode(b, spec, limit, per_file, false).0
+    }
+
+    pub fn search_spec_fuzzy(&self, b: &Bundle, spec: &QuerySpec, limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        self.search_spec_with_mode(b, spec, limit, per_file, true)
+    }
+
+    fn search_spec_with_mode(&self, b: &Bundle, spec: &QuerySpec, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let q = spec.text.as_str();
         let filtered = spec.has_filters();
         let terms = self.query_terms(q);
         if terms.is_empty() {
-            return vec![];
+            return (vec![], vec![]);
         }
         let n = self.n_entries as f32;
-        let idf: Vec<f32> = terms
-            .iter()
-            .map(|t| {
-                let df = *self.df.get(t).unwrap_or(&0) as f32;
-                ((n - df + 0.5) / (df + 0.5) + 1.0).ln() * spec.weight(t)
-            })
-            .collect();
-        let idf_sum: f32 = idf.iter().sum::<f32>().max(1e-6);
+
+        enum TermPlan {
+            Exact { key: String, idf: f32 },
+            Oov { cands: Vec<(String, f32, f32)> },
+        }
+
+        let build_plans = |allow_substr: bool| -> (Vec<TermPlan>, f32, Vec<(String, Vec<String>)>) {
+            let mut plans = Vec::with_capacity(terms.len());
+            let mut idf_sum = 0.0f32;
+            let mut approx = Vec::new();
+            for t in &terms {
+                let wm = spec.weight(t);
+                if let Some((key, df)) = self.resolve_term(t) {
+                    let df_f = df as f32;
+                    let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * wm;
+                    idf_sum += idf;
+                    plans.push(TermPlan::Exact { key, idf });
+                } else {
+                    let fb_idf = ((n + 0.5) / 0.5 + 1.0).ln() * wm;
+                    idf_sum += fb_idf;
+                    let exps = if fuzzy { self.expand_oov(t, allow_substr) } else { Vec::new() };
+                    if !exps.is_empty() {
+                        let matched_names: Vec<String> = exps.iter().map(|(c, _, _)| c.clone()).collect();
+                        approx.push((t.clone(), matched_names));
+                    }
+                    let cands = exps
+                        .into_iter()
+                        .map(|(c, df, w)| {
+                            let df_f = df as f32;
+                            let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * wm;
+                            (c, idf, w)
+                        })
+                        .collect();
+                    plans.push(TermPlan::Oov { cands });
+                }
+            }
+            (plans, idf_sum.max(1e-6), approx)
+        };
+
+        let score_with = |plans: &[TermPlan], idf_sum: f32| -> Vec<Hit> {
+            let mut hits: Vec<Hit> = Vec::new();
+            for e in &self.entries {
+                let mut s = 0.0;
+                let mut matched_idf = 0.0;
+                let mut matched = 0;
+                let mut own_matched = false;
+                let norm = K1 * (1.0 - B + B * e.len / self.avglen);
+                for plan in plans {
+                    match plan {
+                        TermPlan::Exact { key, idf } => {
+                            if let Some(&raw_f) = e.tf.get(key.as_str()) {
+                                if raw_f > 0.0 {
+                                    own_matched = true;
+                                }
+                                let f = raw_f.abs();
+                                s += idf * f * (K1 + 1.0) / (f + norm);
+                                matched_idf += idf;
+                                matched += 1;
+                            }
+                        }
+                        TermPlan::Oov { cands, .. } => {
+                            let mut best: Option<(f32, f32, bool)> = None;
+                            for (c, idf, w) in cands {
+                                if let Some(&raw_f) = e.tf.get(c.as_str()) {
+                                    let f = raw_f.abs();
+                                    let contrib = w * idf * f * (K1 + 1.0) / (f + norm);
+                                    let own = raw_f > 0.0;
+                                    match best {
+                                        None => best = Some((contrib, idf * w, own)),
+                                        Some((bc, _, bown)) if contrib > bc => best = Some((contrib, idf * w, bown || own)),
+                                        Some((bc, bidf, bown)) => best = Some((bc, bidf, bown || own)),
+                                    }
+                                }
+                            }
+                            if let Some((contrib, idf_share, own)) = best {
+                                s += contrib;
+                                matched_idf += idf_share;
+                                matched += 1;
+                                if own {
+                                    own_matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched == 0 {
+                    continue;
+                }
+                if filtered
+                    && !(spec.passes_terms(|t| e.tf.contains_key(t)) && spec.passes_raw(&e.raw))
+                {
+                    continue;
+                }
+                s *= 0.5 + 0.5 * (matched_idf / idf_sum);
+                if !own_matched && e.sec != usize::MAX {
+                    s *= META_ONLY_SEC_PENALTY;
+                }
+                hits.push(Hit { doc: e.doc, sec: e.sec, score: s });
+            }
+            hits
+        };
+
+        let (mut plans, mut idf_sum, mut approx) = build_plans(false);
+        let mut hits = score_with(&plans, idf_sum);
+        if fuzzy
+            && hits.is_empty()
+            && !filtered
+            && terms.iter().any(|t| t.len() >= SUBSTR_MIN_LEN && self.resolve_term(t).is_none())
+        {
+            (plans, idf_sum, approx) = build_plans(true);
+            hits = score_with(&plans, idf_sum);
+        }
+        let _ = (&plans, idf_sum);
+        if hits.is_empty() {
+            return (vec![], vec![]);
+        }
+
         // Exact phrases: the whole query when it is short, and every alternative of a
         // grep pattern. Identifiers (with _ - . or digits) count as phrases on their own.
         let mut phrases: Vec<String> = Vec::new();
@@ -830,35 +1115,8 @@ impl Index {
             .filter(|a| a.len() >= 3)
             .collect();
         let q_exact = norm_exact(q);
-        let mut hits: Vec<Hit> = Vec::new();
-        for e in &self.entries {
-            let mut s = 0.0;
-            let mut matched_idf = 0.0;
-            let mut matched = 0;
-            let mut own_matched = false;
-            let norm = K1 * (1.0 - B + B * e.len / self.avglen);
-            for (ti, t) in terms.iter().enumerate() {
-                if let Some(&raw_f) = e.tf.get(t) {
-                    if raw_f > 0.0 {
-                        own_matched = true;
-                    }
-                    let f = raw_f.abs();
-                    s += idf[ti] * f * (K1 + 1.0) / (f + norm);
-                    matched_idf += idf[ti];
-                    matched += 1;
-                }
-            }
-            if matched == 0 {
-                continue;
-            }
-            if filtered && !(spec.passes_terms(|t| e.tf.contains_key(t)) && spec.passes_raw(&e.raw)) {
-                continue;
-            }
-            // Reward covering the query, not repeating one word of it.
-            s *= 0.5 + 0.5 * (matched_idf / idf_sum);
-            if !own_matched && e.sec != usize::MAX {
-                s *= META_ONLY_SEC_PENALTY;
-            }
+        for h in &mut hits {
+            let e = self.entries.iter().find(|en| en.doc == h.doc && en.sec == h.sec).expect("entry exists");
             if !phrases.is_empty() {
                 let mut matched_phrase = phrases.iter().any(|p| e.raw.contains(p.as_str()));
                 if !matched_phrase && !e.raw.is_ascii() && phrases.iter().any(|p| p.is_ascii()) {
@@ -866,42 +1124,37 @@ impl Index {
                     matched_phrase = phrases.iter().any(|p| p.is_ascii() && folded_raw.contains(p.as_str()));
                 }
                 if matched_phrase {
-                    s *= PHRASE_BOOST;
+                    h.score *= PHRASE_BOOST;
                 }
             }
             let d = &b.docs[e.doc];
             // The query names this file: its stem or a folder in its path.
             let stem = d.rel.trim_end_matches(".md").to_lowercase();
             if name_alts.iter().any(|a| stem.rsplit('/').next() == Some(a.as_str()) || stem.split('/').any(|seg| seg == a)) {
-                s *= NAME_BOOST;
+                h.score *= NAME_BOOST;
             }
             if !d.is_index && q_exact.len() >= 2 {
                 let file_stem = stem.rsplit('/').next().unwrap_or("");
                 if norm_exact(&d.meta.title) == q_exact || norm_exact(file_stem) == q_exact {
-                    s *= EXACT_MATCH_BOOST;
+                    h.score *= EXACT_MATCH_BOOST;
                 }
             }
             if d.is_index {
-                s *= INDEX_PENALTY;
+                h.score *= INDEX_PENALTY;
             }
             if d.meta.is_superseded() {
-                s *= SUPERSEDED_PENALTY;
+                h.score *= SUPERSEDED_PENALTY;
             } else if d.meta.status.eq_ignore_ascii_case("deprecated") {
-                s *= 0.7;
+                h.score *= 0.7;
             }
-            hits.push(Hit { doc: e.doc, sec: e.sec, score: s });
         }
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        // A file's score is its best section plus a share of its second best, so a file
-        // about the topic beats a file with one stray mention. Sections keep their order
-        // inside the file; files are ordered by file score.
         let mut fscore: FxHashMap<usize, (f32, usize)> = FxHashMap::default();
         for h in &hits {
             let e = fscore.entry(h.doc).or_insert((0.0, 0));
             if e.1 == 0 { e.0 = h.score; } else if e.1 == 1 { e.0 += SECOND_SECTION_SHARE * h.score; }
             e.1 += 1;
         }
-        // A static PageRank prior: concepts many others link to rank a little higher.
         for (d, v) in fscore.iter_mut() {
             v.0 *= self.graph.rank[*d].clamp(0.25, 8.0).powf(PR_ALPHA);
         }
@@ -922,7 +1175,7 @@ impl Index {
                 break;
             }
         }
-        out
+        (out, approx)
     }
 }
 
@@ -999,13 +1252,21 @@ impl Index {
     /// Several phrasings in one call: each query is ranked on its own, then the
     /// rankings are fused by reciprocal rank, so a section found by more phrasings,
     /// or ranked higher by one, comes first. Each section appears once.
-    pub fn search_many(&self, b: &Bundle, queries: &[String], limit: usize, per_file: usize) -> Vec<Hit> {
+    pub fn search_many_fuzzy(&self, b: &Bundle, queries: &[String], limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        let fuzzy = true;
         if queries.len() == 1 {
-            return self.search(b, &queries[0], limit, per_file);
+            return self.search_spec_with_mode(b, &QuerySpec::plain(&queries[0]), limit, per_file, fuzzy);
         }
         let mut fused: FxHashMap<(usize, usize), f32> = FxHashMap::default();
+        let mut approx: Vec<(String, Vec<String>)> = Vec::new();
         for q in queries {
-            for (rank, h) in self.search(b, q, limit * 2, per_file).iter().enumerate() {
+            let (qh, qa) = self.search_spec_with_mode(b, &QuerySpec::plain(q), limit * 2, per_file, fuzzy);
+            for (qt, ms) in qa {
+                if !approx.iter().any(|(x, _)| x == &qt) {
+                    approx.push((qt, ms));
+                }
+            }
+            for (rank, h) in qh.iter().enumerate() {
                 *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
             }
         }
@@ -1033,22 +1294,30 @@ impl Index {
                 break;
             }
         }
-        out
+        (out, approx)
     }
 
     /// Short-query follow-up context: when the current query has <= 3 content terms
     /// and a previous message `ctx` is supplied, fuse primary hits (1.0) with context
     /// hits (0.45) via reciprocal rank fusion. Ignored for queries with >= 4 terms.
     pub fn search_with_context(&self, b: &Bundle, q: &str, ctx: Option<&str>, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_with_context_mode(b, q, ctx, limit, per_file, false).0
+    }
+
+    pub fn search_with_context_fuzzy(&self, b: &Bundle, q: &str, ctx: Option<&str>, limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        self.search_with_context_mode(b, q, ctx, limit, per_file, true)
+    }
+
+    fn search_with_context_mode(&self, b: &Bundle, q: &str, ctx: Option<&str>, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let Some(c) = ctx.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.search(b, q, limit, per_file);
+            return self.search_spec_with_mode(b, &QuerySpec::plain(q), limit, per_file, fuzzy);
         };
         if self.query_terms(q).len() > 3 {
-            return self.search(b, q, limit, per_file);
+            return self.search_spec_with_mode(b, &QuerySpec::plain(q), limit, per_file, fuzzy);
         }
-        let deep = self.search(b, q, (limit * 2).max(CONTEXT_POOL), per_file);
+        let (deep, approx) = self.search_spec_with_mode(b, &QuerySpec::plain(q), (limit * 2).max(CONTEXT_POOL), per_file, fuzzy);
         let secondary = self.search(b, c, limit * 2, per_file);
-        fuse_context(deep, secondary, limit, per_file)
+        (fuse_context(deep, secondary, limit, per_file), approx)
     }
 
     /// Decisions and architecture concepts linked to the top hits but not among them:
@@ -1102,7 +1371,10 @@ pub fn snippet(tok: &Index, d: &Doc, s: Option<&Section>, q: &str, max: usize) -
             continue;
         }
         let lt = tok.tok.tokens(l);
-        let n = terms.iter().filter(|t| lt.contains(t)).count();
+        let n = terms
+            .iter()
+            .filter(|t| lt.contains(t) || tok.tok.folded_fallback(t).is_some_and(|f| lt.contains(&f)))
+            .count();
         if n > best.0 || best.1.is_empty() {
             best = (n, l.to_string());
         }
@@ -1112,4 +1384,48 @@ pub fn snippet(tok: &Index, d: &Doc, s: Option<&Section>, q: &str, max: usize) -
         s = s.chars().take(max).collect::<String>() + "…";
     }
     s
+}
+
+#[cfg(test)]
+mod fuzzy_i18n_tests {
+    use super::*;
+
+    #[test]
+    fn dl1_handles_substitutions_transpositions_and_indels() {
+        assert!(damerau_levenshtein_le1("okfcahce", "okfcache")); // transposition
+        assert!(damerau_levenshtein_le1("rankign", "ranking")); // transposition
+        assert!(damerau_levenshtein_le1("deicision", "decision")); // insertion
+        assert!(damerau_levenshtein_le1("worktre", "worktree")); // deletion
+        assert!(damerau_levenshtein_le1("okfcacbe", "okfcache")); // substitution
+        assert!(!damerau_levenshtein_le1("okfcache", "okfcache")); // exact != le1
+        assert!(!damerau_levenshtein_le1("abcdef", "abxyef")); // d=2
+        assert!(!damerau_levenshtein_le1("hóa", "hoa")); // non-ASCII ignored
+    }
+
+    #[test]
+    fn compound_stem_and_multilingual_cjk_hangul_tokens() {
+        let tok = Tokenizer::new();
+        // stat-validated indexes `statvalidated`; query `statvalidated` stems to `statvalid`,
+        // which matches `statvalidated` via OOV prefix expansion in `okf find`.
+        let doc_toks = tok.tokens("stat-validated");
+        assert!(doc_toks.contains(&"statvalidated".to_string()), "{doc_toks:?}");
+        let q_toks = tok.query_terms("statvalidated");
+        assert_eq!(q_toks, vec!["statvalid".to_string()]);
+        assert!("statvalidated".starts_with(&q_toks[0]));
+
+        // Bidirectional Vietnamese: folded_fallback converts marked query terms
+        let vi_q = tok.query_terms("hóa đơn");
+        assert_eq!(tok.folded_fallback(&vi_q[0]).as_deref(), Some("hoa"));
+        assert_eq!(tok.folded_fallback(&vi_q[1]).as_deref(), Some("don"));
+
+        // Chinese, Japanese, Korean bigrams + 1-char CJK + mixed ASCII/CJK + count parity
+        for sample in ["全文搜索算法", "日本語テスト", "인증을 처리한다", "okf全文搜索", "表"] {
+            let base = tok.tokens_base(sample);
+            assert_eq!(tok.count(sample), base.len(), "count mismatch on {sample:?}: {base:?}");
+        }
+        assert!(tok.tokens("全文搜索算法").contains(&"搜索".to_string()));
+        assert!(tok.tokens("日本語テスト").contains(&"テス".to_string()));
+        assert!(tok.tokens("인증을 처리한다").contains(&"인증".to_string()));
+        assert_eq!(tok.tokens("表"), vec!["表".to_string()]);
+    }
 }

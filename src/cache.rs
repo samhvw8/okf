@@ -26,7 +26,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAGIC: &[u8; 8] = b"OKFCACH3";
+const MAGIC: &[u8; 8] = b"OKFCACH4";
 pub const FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 104;
 const RACY_NS: i128 = 2_000_000_000;
@@ -934,6 +934,97 @@ impl LoadedCache {
     }
 
     #[inline]
+    fn vocab_entry(&self, tid: usize) -> (&str, usize, usize) {
+        let base = self.vocab_index_off + tid * 16;
+        let post_off = u32::from_le_bytes(self.buf[base + 8..base + 12].try_into().unwrap()) as usize;
+        let df = u32::from_le_bytes(self.buf[base + 12..base + 16].try_into().unwrap()) as usize;
+        (self.vocab_term(tid), post_off, df)
+    }
+
+    fn lower_bound_vocab(&self, prefix: &str) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.header.vocab_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.vocab_term(mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn expand_oov(&self, term: &str, allow_substr: bool) -> Vec<(String, usize, usize, f32)> {
+        if !term.is_ascii() {
+            if let Some(fb) = self.tok.folded_fallback(term) {
+                if let Some((post_off, df)) = self.lookup_term(&fb) {
+                    if df > 0 {
+                        return vec![(fb, post_off, df, 0.7)];
+                    }
+                }
+            }
+            return Vec::new();
+        }
+        let mut selected: Vec<(String, usize, usize, f32)> = Vec::new();
+        if term.len() >= search::PREFIX_MIN_LEN {
+            let mut prefs: Vec<(&str, usize, usize)> = Vec::new();
+            let mut tid = self.lower_bound_vocab(term);
+            while tid < self.header.vocab_count {
+                let (cand, post_off, df) = self.vocab_entry(tid);
+                if !cand.starts_with(term) {
+                    break;
+                }
+                if cand != term && df > 0 {
+                    prefs.push((cand, post_off, df));
+                }
+                tid += 1;
+            }
+            prefs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.2.cmp(&b.2)).then(a.0.cmp(b.0)));
+            for (c, post_off, df) in prefs.into_iter().take(search::PREFIX_CAP) {
+                selected.push((c.to_string(), post_off, df, search::PREFIX_WEIGHT));
+            }
+        }
+        if term.len() >= search::DL1_MIN_LEN {
+            let mut typs: Vec<(&str, usize, usize)> = Vec::new();
+            for tid in 0..self.header.vocab_count {
+                let (cand, post_off, df) = self.vocab_entry(tid);
+                if df > 0
+                    && cand.len().abs_diff(term.len()) <= 1
+                    && cand.is_ascii()
+                    && !selected.iter().any(|(s, _, _, _)| s == cand)
+                    && search::damerau_levenshtein_le1(term, cand)
+                {
+                    typs.push((cand, post_off, df));
+                }
+            }
+            typs.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.len().cmp(&b.0.len())).then(a.0.cmp(b.0)));
+            for (c, post_off, df) in typs.into_iter().take(search::DL1_CAP) {
+                selected.push((c.to_string(), post_off, df, search::DL1_WEIGHT));
+            }
+        }
+        if allow_substr && term.len() >= search::SUBSTR_MIN_LEN {
+            let mut subs: Vec<(&str, usize, usize)> = Vec::new();
+            for tid in 0..self.header.vocab_count {
+                let (cand, post_off, df) = self.vocab_entry(tid);
+                if df > 0
+                    && cand.len() > term.len()
+                    && cand.is_ascii()
+                    && cand.contains(term)
+                    && !selected.iter().any(|(s, _, _, _)| s == cand)
+                {
+                    subs.push((cand, post_off, df));
+                }
+            }
+            subs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.2.cmp(&b.2)).then(a.0.cmp(b.0)));
+            for (c, post_off, df) in subs.into_iter().take(search::SUBSTR_CAP) {
+                selected.push((c.to_string(), post_off, df, search::SUBSTR_WEIGHT));
+            }
+        }
+        selected
+    }
+
+    #[inline]
     fn entry_meta(&self, eid: u32) -> (usize, usize, f32) {
         let base = self.header.inverted_offset + (eid as usize) * 12;
         let doc = u32::from_le_bytes(self.buf[base..base + 4].try_into().unwrap()) as usize;
@@ -1097,51 +1188,107 @@ impl LoadedCache {
     /// `search` for a parsed `--query` (see `Index::search_spec`): the same weights and
     /// filters. Weights change the base score only, so the phrase upper bound stays exact.
     pub fn search_spec(&self, spec: &search::QuerySpec, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_spec_with_mode(spec, limit, per_file, false).0
+    }
+
+    /// Fuzzy/subword variant for `okf find` only (disabled in `okf hook prompt`).
+    pub fn search_spec_fuzzy(&self, spec: &search::QuerySpec, limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        self.search_spec_with_mode(spec, limit, per_file, true)
+    }
+
+    fn search_spec_with_mode(&self, spec: &search::QuerySpec, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let q = spec.text.as_str();
         let terms = self.tok.query_terms(q);
         if terms.is_empty() || self.header.entry_count == 0 {
-            return vec![];
+            return (vec![], vec![]);
         }
         let n = self.header.entry_count as f32;
-        let mut postings_list: Vec<Option<(usize, usize, f32)>> = Vec::with_capacity(terms.len());
-        let mut idf_sum = 0.0f32;
-        for t in &terms {
-            if let Some((post_off, df)) = self.lookup_term(t) {
-                let df_f = df as f32;
-                let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * spec.weight(t);
-                idf_sum += idf;
-                postings_list.push(Some((post_off, df, idf)));
-            } else {
-                let idf = ((n + 0.5) / 0.5 + 1.0).ln() * spec.weight(t);
-                idf_sum += idf;
-                postings_list.push(None);
-            }
-        }
-        let idf_sum = idf_sum.max(1e-6);
 
-        // Accumulate (bm25_sum, matched_idf, own_matched) per matching entry_id in exact `terms` order.
-        let mut acc: FxHashMap<u32, (f32, f32, bool)> = FxHashMap::default();
-        for item in &postings_list {
-            let Some((post_off, df, idf)) = *item else { continue };
-            let mut p = self.inv_postings_off + post_off;
-            for _ in 0..df {
-                let eid = u32::from_le_bytes(self.buf[p..p + 4].try_into().unwrap());
-                let raw_f = f32::from_le_bytes(self.buf[p + 4..p + 8].try_into().unwrap());
-                p += 8;
-                let f = raw_f.abs();
-                let (_, _, len) = self.entry_meta(eid);
-                let norm = K1 * (1.0 - B + B * len / self.header.avglen);
-                let contrib = idf * f * (K1 + 1.0) / (f + norm);
-                let e = acc.entry(eid).or_insert((0.0, 0.0, false));
-                e.0 += contrib;
-                e.1 += idf;
-                if raw_f > 0.0 {
-                    e.2 = true;
+        let accumulate = |allow_substr: bool| -> (FxHashMap<u32, (f32, f32, bool)>, f32, Vec<(String, Vec<String>)>) {
+            let mut acc: FxHashMap<u32, (f32, f32, bool)> = FxHashMap::default();
+            let mut idf_sum = 0.0f32;
+            let mut approx: Vec<(String, Vec<String>)> = Vec::new();
+            for t in &terms {
+                let wm = spec.weight(t);
+                if let Some((post_off, df)) = self.lookup_term(t) {
+                    let df_f = df as f32;
+                    let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * wm;
+                    idf_sum += idf;
+                    let mut p = self.inv_postings_off + post_off;
+                    for _ in 0..df {
+                        let eid = u32::from_le_bytes(self.buf[p..p + 4].try_into().unwrap());
+                        let raw_f = f32::from_le_bytes(self.buf[p + 4..p + 8].try_into().unwrap());
+                        p += 8;
+                        let f = raw_f.abs();
+                        let (_, _, len) = self.entry_meta(eid);
+                        let norm = K1 * (1.0 - B + B * len / self.header.avglen);
+                        let contrib = idf * f * (K1 + 1.0) / (f + norm);
+                        let e = acc.entry(eid).or_insert((0.0, 0.0, false));
+                        e.0 += contrib;
+                        e.1 += idf;
+                        if raw_f > 0.0 {
+                            e.2 = true;
+                        }
+                    }
+                } else {
+                    let fb_idf = ((n + 0.5) / 0.5 + 1.0).ln() * wm;
+                    idf_sum += fb_idf;
+                    if !fuzzy {
+                        continue;
+                    }
+                    let exps = self.expand_oov(t, allow_substr);
+                    if exps.is_empty() {
+                        continue;
+                    }
+                    let matched_names: Vec<String> = exps.iter().map(|(c, _, _, _)| c.clone()).collect();
+                    approx.push((t.clone(), matched_names));
+                    // Take MAX contribution per entry across expansions of this single query term.
+                    let mut best: FxHashMap<u32, (f32, f32, bool)> = FxHashMap::default();
+                    for (_, post_off, df, weight) in exps {
+                        let df_f = df as f32;
+                        let cand_idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln() * wm;
+                        let mut p = self.inv_postings_off + post_off;
+                        for _ in 0..df {
+                            let eid = u32::from_le_bytes(self.buf[p..p + 4].try_into().unwrap());
+                            let raw_f = f32::from_le_bytes(self.buf[p + 4..p + 8].try_into().unwrap());
+                            p += 8;
+                            let f = raw_f.abs();
+                            let (_, _, len) = self.entry_meta(eid);
+                            let norm = K1 * (1.0 - B + B * len / self.header.avglen);
+                            let contrib = weight * cand_idf * f * (K1 + 1.0) / (f + norm);
+                            let own = raw_f > 0.0;
+                            best.entry(eid)
+                                .and_modify(|cur| {
+                                    if contrib > cur.0 {
+                                        cur.0 = contrib;
+                                        cur.1 = cand_idf * weight;
+                                    }
+                                    cur.2 |= own;
+                                })
+                                .or_insert((contrib, cand_idf * weight, own));
+                        }
+                    }
+                    for (eid, (contrib, idf_share, own)) in best {
+                        let e = acc.entry(eid).or_insert((0.0, 0.0, false));
+                        e.0 += contrib;
+                        e.1 += idf_share;
+                        e.2 |= own;
+                    }
                 }
             }
+            (acc, idf_sum.max(1e-6), approx)
+        };
+
+        let (mut acc, mut idf_sum, mut approx) = accumulate(false);
+        if fuzzy
+            && acc.is_empty()
+            && !spec.has_filters()
+            && terms.iter().any(|t| t.len() >= search::SUBSTR_MIN_LEN && self.lookup_term(t).is_none())
+        {
+            (acc, idf_sum, approx) = accumulate(true);
         }
         if spec.has_filters() {
-            // Which entries hold each filter token, read from its postings.
+            // Which entries hold each filter token, read from its postings (strict, never fuzzy).
             let mut holders: FxHashMap<&str, rustc_hash::FxHashSet<u32>> = FxHashMap::default();
             for t in spec.filter_tokens() {
                 let mut set = rustc_hash::FxHashSet::default();
@@ -1157,7 +1304,7 @@ impl LoadedCache {
             acc.retain(|eid, _| spec.passes_terms(|t| holders.get(t).is_some_and(|s| s.contains(eid))));
         }
         if acc.is_empty() {
-            return vec![];
+            return (vec![], vec![]);
         }
 
         let needs_raw = spec.needs_raw();
@@ -1227,7 +1374,7 @@ impl LoadedCache {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(a.0.cmp(&b.0))
             });
-            return flatten_hits(doc_cands, limit, per_file);
+            return (flatten_hits(doc_cands, limit, per_file), approx);
         }
 
         // Exact upper-bound phrase check:
@@ -1319,16 +1466,24 @@ impl LoadedCache {
             }
         }
 
-        flatten_hits(confirmed, limit, per_file)
+        (flatten_hits(confirmed, limit, per_file), approx)
     }
 
-    pub fn search_many(&self, queries: &[String], limit: usize, per_file: usize) -> Vec<Hit> {
+    pub fn search_many_fuzzy(&self, queries: &[String], limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        let fuzzy = true;
         if queries.len() == 1 {
-            return self.search(&queries[0], limit, per_file);
+            return self.search_spec_with_mode(&search::QuerySpec::plain(&queries[0]), limit, per_file, fuzzy);
         }
         let mut fused: FxHashMap<(usize, usize), f32> = FxHashMap::default();
+        let mut approx: Vec<(String, Vec<String>)> = Vec::new();
         for q in queries {
-            for (rank, h) in self.search(q, limit * 2, per_file).iter().enumerate() {
+            let (qh, qa) = self.search_spec_with_mode(&search::QuerySpec::plain(q), limit * 2, per_file, fuzzy);
+            for (qt, ms) in qa {
+                if !approx.iter().any(|(x, _)| x == &qt) {
+                    approx.push((qt, ms));
+                }
+            }
+            for (rank, h) in qh.iter().enumerate() {
                 *fused.entry((h.doc, h.sec)).or_insert(0.0) += 1.0 / (10.0 + rank as f32);
             }
         }
@@ -1361,19 +1516,27 @@ impl LoadedCache {
                 break;
             }
         }
-        out
+        (out, approx)
     }
 
     pub fn search_with_context(&self, q: &str, ctx: Option<&str>, limit: usize, per_file: usize) -> Vec<Hit> {
+        self.search_with_context_mode(q, ctx, limit, per_file, false).0
+    }
+
+    pub fn search_with_context_fuzzy(&self, q: &str, ctx: Option<&str>, limit: usize, per_file: usize) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
+        self.search_with_context_mode(q, ctx, limit, per_file, true)
+    }
+
+    fn search_with_context_mode(&self, q: &str, ctx: Option<&str>, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let Some(c) = ctx.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.search(q, limit, per_file);
+            return self.search_spec_with_mode(&search::QuerySpec::plain(q), limit, per_file, fuzzy);
         };
         if self.tok.query_terms(q).len() > 3 {
-            return self.search(q, limit, per_file);
+            return self.search_spec_with_mode(&search::QuerySpec::plain(q), limit, per_file, fuzzy);
         }
-        let deep = self.search(q, (limit * 2).max(search::CONTEXT_POOL), per_file);
+        let (deep, approx) = self.search_spec_with_mode(&search::QuerySpec::plain(q), (limit * 2).max(search::CONTEXT_POOL), per_file, fuzzy);
         let secondary = self.search(c, limit * 2, per_file);
-        search::fuse_context(deep, secondary, limit, per_file)
+        (search::fuse_context(deep, secondary, limit, per_file), approx)
     }
 
     /// The query words that no indexed entry holds (see `search::unmatched_words`).

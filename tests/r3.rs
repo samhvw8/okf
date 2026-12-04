@@ -932,3 +932,81 @@ fn j_pre_tool_hook_reminds_tersely_on_okf_bypass_and_stays_silent_otherwise() {
     let msg = v["reason"].as_str().unwrap();
     assert!(msg.contains("okf find") && msg.len() <= 75, "unexpected agy reason: {msg}");
 }
+
+#[test]
+fn k_multilingual_cjk_vietnamese_and_oov_fuzzy_find() {
+    let dir = tempdir("k-fuzzy-i18n");
+    let cache_dir = tempdir("k-fuzzy-cache");
+    let state = tempdir("k-fuzzy-state");
+    let b = dir.join(".okf");
+    write(
+        &b.join("index.md"),
+        "---\nokf_version: '0.2'\n---\n# Index\n\n* [Cache](cache.md) - okfcache design\n* [Config](config.md) - configuration\n* [I18n](i18n.md) - Vietnamese and CJK\n* [Auth](auth.md) - oauth tokens\n",
+    );
+    write(
+        &b.join("cache.md"),
+        "---\ntype: Decision\ntitle: Stat-validated okfcache\ndescription: Binary index cache\n---\n# Layout\nThe stat-validated okfcache stores rankings cleanly.\n",
+    );
+    write(
+        &b.join("config.md"),
+        "---\ntype: Design\ntitle: Configuration guide\ndescription: How configuration loads\n---\n# Setup\nConfiguration lives in okf.config.toml.\n",
+    );
+    write(
+        &b.join("auth.md"),
+        "---\ntype: Design\ntitle: OAuth tokens\ndescription: OAuth client flow\n---\n# Flow\nOAuth tokens refresh automatically.\n",
+    );
+    write(
+        &b.join("i18n.md"),
+        "---\ntype: Guide\ntitle: Multilingual notes\ndescription: Vietnamese and CJK\n---\n# Languages\nUnmarked: hoa don thanh toan. Marked: thời gian xử lý.\nChinese: 全文搜索算法 table (表)。\nJapanese: 日本語テスト手順。\nKorean: 인증을 처리한다.\n",
+    );
+
+    let envs_cached = [("OKF_CACHE_DIR", cache_dir.to_str().unwrap())];
+    let envs_uncached = [("OKF_CACHE", "off")];
+
+    for envs in [envs_cached.as_slice(), envs_uncached.as_slice()] {
+        // 1. Typo DL1 + Matched approx footer
+        let out = run_okf(&dir, &["find", "okfcahce"], envs, None);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("cache.md"), "typo okfcahce failed:\n{s}");
+        assert!(s.contains("Matched approx:"), "missing approx note:\n{s}");
+        assert!(!s.contains("No concept contains:"), "recovered typo listed as unmatched:\n{s}");
+
+        // 2. Prefix expansion: config -> configuration
+        let out = run_okf(&dir, &["find", "config"], envs, None);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("config.md"), "prefix config->configuration failed:\n{s}");
+
+        // 3. 0-hit subword fallback: cache -> okfcache / auth -> oauth
+        let out = run_okf(&dir, &["find", "auth"], envs, None);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("auth.md"), "subword auth->oauth failed:\n{s}");
+
+        // 4. Joined-compound stem fix: statvalidated -> stat-validated
+        let out = run_okf(&dir, &["find", "statvalidated"], envs, None);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("cache.md"), "joined compound stem statvalidated failed:\n{s}");
+
+        // 5. Bidirectional Vietnamese: marked query -> unmarked doc, unmarked query -> marked doc
+        for q in ["hóa đơn", "thoi gian"] {
+            let out = run_okf(&dir, &["find", q], envs, None);
+            let s = String::from_utf8_lossy(&out.stdout);
+            assert!(s.contains("i18n.md"), "Vietnamese query {q:?} failed:\n{s}");
+        }
+
+        // 6. Chinese, Japanese, Korean, and 1-char CJK
+        for q in ["搜索", "表", "テスト", "인증"] {
+            let out = run_okf(&dir, &["find", q], envs, None);
+            let s = String::from_utf8_lossy(&out.stdout);
+            assert!(s.contains("i18n.md"), "CJK/Hangul query {q:?} failed:\n{s}");
+        }
+
+        // 7. Strict filter (+word) never fuzzy-expands
+        let out = run_okf(&dir, &["find", "--query", "+okfcahce"], envs, None);
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("No match"), "+okfcahce must stay strict:\n{s}");
+    }
+
+    // 8. Prompt hook keeps fuzzy expansion OFF (silence on typo `okfcahce`)
+    let p_out = hook_prompt(&dir, &state, "okfcahce", None);
+    assert!(p_out.is_empty(), "prompt hook must NOT fuzzy-fire on typo, got:\n{p_out}");
+}
