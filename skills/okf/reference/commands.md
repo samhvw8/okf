@@ -27,7 +27,7 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 3. When the user agrees, run `okf install --yes`. Then run `okf install --check`.
 4. A line with `NOT OURS` names a file okf did not write. Leave it. Tell the user; `--force` replaces it and is the user's call.
 5. Codex: tell the user to open `/hooks` in Codex once and trust the okf hooks.
-6. Tell the user to set `export OKF_CACHE_DIR=~/.cache/okf` in their shell profile, so the cache stays out of their bundles. Do not edit the shell profile unless they ask.
+6. Tell the user to set `export OKF_CACHE_DIR=~/.cache/okf` in their shell profile, so the index cache, change journal, and `usage.log` stay out of their bundles (`OKF_NO_USAGE=1` disables usage-prior ranking). Do not edit the shell profile unless they ask.
 7. If the project has no `.okf/` folder, offer `okf init .okf --title "<project name>"`.
 
 `okf install --harness <names>` limits the run: `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`. `okf uninstall --yes` removes what `okf install` put in place.
@@ -36,7 +36,7 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 
 1. Update the binary the way it was installed: `mise up github:samhvw8/okf`, or run the `curl` line from Setup again.
 2. Run `okf install --check`. When it reports a difference, run `okf install --yes`.
-3. With ccp: `ccp source update samhvw8/okf` updates the skill and the hooks.
+3. With ccp: `ccp source update samhvw8/okf` updates the skill and the hooks, then sync mirrored harnesses with `ccp omp sync && ccp opencode sync && ccp agy sync`.
 
 ## Stale
 

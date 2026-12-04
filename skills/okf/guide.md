@@ -79,7 +79,7 @@ Use this mode to keep a bundle in sync with reality.
 
 1. Identify which concepts the change affects (search by `resource`, path, or topic). This bookkeeping is exactly what agents are good at — touch every affected file in one pass.
 2. Update the body and `generated.at` (with your own actor in `generated.by`); fix or add cross-links; create new concepts for new assets; mark removed assets `status: deprecated` and note the deprecation in `log.md` rather than silently deleting context. Facing a whole v0.1 bundle rather than a stray field? Do not hand-edit it — run the validator's `--migrate` once.
-3. Update the relevant `index.md` files. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Run `okf index` to refresh marked `<!-- okf:index -->` blocks and `okf index --check` to list unindexed concepts. Add a dated entry at the top of `log.md` describing what changed. Add it with `okf log add "<text>"` (`--type Fix` and so on), not by editing `log.md`: it stamps the time and puts the entry in its place. When you add to a timeline section inside a concept, add the new row at the top.
+3. Update the relevant `index.md` files (a new dated concept goes at the top of its group). Run `okf index [bundle]` to refresh marked `<!-- okf:index -->` blocks and `okf index [bundle] --check` to list unindexed concepts. Add a dated entry at the top of `log.md` describing what changed with `okf log add [bundle] "<text>"` (`--type Fix` and so on), not by editing `log.md`: it stamps the time and puts the entry in its place. When you add to a timeline section inside a concept, add the new row at the top.
 4. Validate.
 
 ## Consume
@@ -94,6 +94,9 @@ Use a bundle as context.
 Reading with `okf`:
 
 - `okf show <path>` prints a short file whole (up to 100 lines) and a longer file's outline, `okf show <path#section>` one section, and `okf show <path>:A-B` a line range (1-based, inclusive), for example before an edit. Several targets go in one call: `okf show a.md#steps b.md c.md:10-20`.
+- `okf show <path#section>` also falls back to alphanumeric-only slug matching (`#changing-vetjson` matches `#changing-vet-json`).
+- `okf find` handles Vietnamese/Latin diacritic folding, CJK/Hangul 2-character bigrams, and OOV fuzzy/subword fallback (diacritic fold, prefix, edit distance 1, and 0-hit substring, shown under `Matched approx: ...`; `+word`/`-word`/`"phrase"` filters stay strict).
+- **Usage-prior ranking:** `okf show` logs accessed concepts to a bounded (`< 16 KB`) `.okfcache/usage.log` so `okf find` and hooks boost active working-set and co-accessed concepts on diffuse queries without overriding crisp lexical matches (`OKF_NO_USAGE=1` disables reading and writing it).
 - `okf show` also takes a filesystem path in another bundle (`okf show ~/other/.okf/runbooks/deploy.md#steps`); `okf find --all-bundles` searches the bundles of the enclosing workspace.
 - `okf config` prints the bundles `okf find` and the prompt hook search in this folder, and why each is there. An `okf.config.toml` in `~/.config` or in a project folder sets them. A symlink inside a bundle that leads out of it is not read, unless the user file says `symlink_guard = false`.
 - `okf find --query '<query>'` takes one string with weights and filters: `word^3` counts 3 times as much, `+word` must be in a hit, `-word` must not, `"a b"` must be there literally. Example: `okf find --query 'oauth^3 +pkce -jwt "token rotation"'`. Use it when plain words rank the wrong topic first; plain `okf find words` reads none of this syntax.

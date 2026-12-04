@@ -119,7 +119,7 @@ After that, the skill gives your agent these commands:
 
 ## Skill and hooks for your agent
 
-`okf install` puts the okf skill and three hooks into the agent harnesses on your machine. It prints its plan first and changes nothing until you pass `--yes`.
+`okf install` puts the okf skill and four hooks into the agent harnesses on your machine. It prints its plan first and changes nothing until you pass `--yes`.
 
 ```bash
 okf install          # the plan
@@ -142,10 +142,11 @@ okf runs the owner's command for anything ccp or Claude Code manages, and writes
 What the hooks do:
 
 - `okf hook session-start` tells a new session where the project's bundle is and records a dirty-file/HEAD baseline.
-- `okf hook prompt` injects high-confidence bundle answers (or medium-confidence concept pointers) before a prompt is processed.
+- `okf hook prompt` injects high-confidence bundle answers (or medium-confidence concept pointers) before a prompt is processed, deduping concepts within a session and staying silent on chatter-only prompts.
+- `okf hook pre-tool` emits an ultra-short reminder when bypassing `okf` on `.okf/` files or piping `okf` to `head`/`tail`.
 - `okf hook stop` blocks the end of a turn that changed code in a repo with a bundle without updating it (respecting the session baseline, `upkeep`, `covers`, `okf log --none`, and `owner: lead` for agent-ops workers).
 
-The hooks run the `okf` command, so it must be on `PATH`. To keep the search cache and the change journal out of your bundles, set this in your shell profile:
+The hooks run the `okf` command, so it must be on `PATH`. To keep the search cache, change journal, and `usage.log` out of your bundles, set this in your shell profile (`OKF_NO_USAGE=1` disables usage-prior tracking):
 
 ```bash
 export OKF_CACHE_DIR=~/.cache/okf   # otherwise okf writes <bundle>/.okfcache/

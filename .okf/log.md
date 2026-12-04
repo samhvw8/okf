@@ -2,6 +2,9 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-05
+* 00:11 **Release**: Release 0.4.0: bounded usage-prior and co-access ranking, CJK/Hangul bigrams and OOV fuzzy/subword fallback in okf find, PreToolUse reminder hook, session-level prompt dedupe, conversation-word silence, cross-bundle session-start, and unified HookInput / agy transcript parsing.
+
 ## 2026-12-04
 * 23:05 **Addition**: Added bounded per-bundle usage-prior and co-access ranking (`src/usage.rs`, `.okfcache/usage.log` < 16 KB, updated silently on `okf show`, opt-out via `OKF_NO_USAGE=1`, two-phase exact parity across `LoadedCache` and `Index`, cold-topic and prompt-hook silence guards): causal replay MRR lifts dev `0.6077 -> 0.6662` (+0.0585), held-out `claude/test` `0.6059 -> 0.6514` (+0.0455, task `0.5752 -> 0.6476`), and cold-start `fresh/test` `0.6681 -> 0.6891` (+0.0210) at +0.08 ms warm overhead and 0 static regression — [ranking](/design/ranking.md#usage-prior), [usage-prior results](/results/2026-12-04-usage-prior.md)
 * 18:30 **Update**: Added CJK/Hangul bigram tokenization (`OKFCACH4`) and OOV-only diacritic/prefix/DL1/substring fallback in `okf find` (off in `okf hook prompt` and `okf batch` to preserve held-out scores and prompt-hook silence)

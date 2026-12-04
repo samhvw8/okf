@@ -1,6 +1,6 @@
 [package]
 name = "okf"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 description = "Read an OKF bundle the cheap way: a budgeted map, ranked section search, one-section reads, and log access without reading log.md"
 license = "MIT"
