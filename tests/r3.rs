@@ -731,9 +731,18 @@ fn g_prompt_hook_dedupes_claude_format_and_skips_home_downscan() {
     let second = hook_prompt(&inside, &state, "how do we do invoice rounding?", Some("sess-dedup-1"));
     assert!(second.is_empty(), "duplicate (session_id, prompt) must be silent, got:\n{second}");
 
-    // A different prompt in the same session still answers.
+    // A different prompt in the same session does not repeat a concept the session already got.
     let other = hook_prompt(&inside, &state, "explain banker's rounding on invoice totals", Some("sess-dedup-1"));
-    assert!(other.contains("0001-invoice-rounding.md"), "new prompt in same session must answer:\n{other}");
+    assert!(!other.contains("0001-invoice-rounding.md"), "a concept already shown must not repeat in the session:\n{other}");
+    // Another session gets it.
+    let fresh = hook_prompt(&inside, &state, "explain banker's rounding on invoice totals", Some("sess-dedup-2"));
+    assert!(fresh.contains("0001-invoice-rounding.md"), "another session must get the concept:\n{fresh}");
+    // A compaction drops what was injected: the session may get the concept again.
+    let compact = serde_json::json!({"session_id": "sess-dedup-1", "source": "compact", "cwd": inside.to_string_lossy()});
+    let out = run_okf(&inside, &["hook", "session-start"], &[("TMPDIR", state.to_str().unwrap())], Some(&compact.to_string()));
+    assert!(out.status.success());
+    let again = hook_prompt(&inside, &state, "what is our invoice rounding rule?", Some("sess-dedup-1"));
+    assert!(again.contains("0001-invoice-rounding.md"), "after a compaction the concept must come back:\n{again}");
 
     // Built-in down-scan is skipped at $HOME when no okf.config.toml is configured.
     let v = serde_json::json!({

@@ -22,6 +22,10 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
     let hi = HookInput::parse_or_default(input, format);
     let raw = hi.cwd;
     let session_id = hi.session_id;
+    // A compaction drops the blocks the prompt hook injected: let it show those concepts again.
+    if super::first_object(input).is_some_and(|f| super::field_any(&f, &["source"]) == "compact") {
+        super::prompt::forget_session(&session_id);
+    }
 
     let start = if raw.is_empty() {
         std::env::current_dir()?.to_string_lossy().into_owned()
