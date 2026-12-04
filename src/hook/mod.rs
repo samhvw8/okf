@@ -1,6 +1,7 @@
 //! `okf hook`: agent lifecycle hooks for Claude Code and agy (`session-start`, `stop`, `prompt`).
 //! Reads hook JSON on stdin and writes hook output on stdout.
 
+mod chatter;
 mod prompt;
 mod session_start;
 mod stop;

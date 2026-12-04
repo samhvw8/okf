@@ -68,6 +68,12 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
 
 /// The block to inject for `prompt` at `cwd`, leaving out concepts in `seen`, or None.
 fn render(cwd: &str, prompt: &str, seen: &HashSet<String>) -> Option<String> {
+    // A prompt made only of conversation words ("ok do it", "continue") names no topic.
+    let tok = Tokenizer::new();
+    let lex = super::chatter::Lexicon::new(&tok);
+    if tok.query_terms(prompt).iter().all(|t| lex.conversation.contains(t)) {
+        return None;
+    }
 
     let start_dir = if cwd.is_empty() {
         std::env::current_dir().ok()?

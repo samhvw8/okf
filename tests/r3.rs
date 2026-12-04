@@ -718,6 +718,23 @@ fn f_multi_bundle_root_stays_silent_on_non_okf_prompts() {
 }
 
 #[test]
+fn i_prompt_hook_skips_conversation_only_prompts() {
+    let ws = synthetic_workspace("i-gate");
+    let state = tempdir("i-gate-state");
+    let inside = ws.join("billing-api");
+    fs::create_dir_all(inside.join(".git")).unwrap();
+    // Conversation words only: silent, even in a bundle whose concepts are written in
+    // those everyday words.
+    for p in ["ok do it", "continue", "yes go ahead, thanks", "thử lại lần nữa xem", "ok làm tiếp đi"] {
+        let out = hook_prompt(&inside, &state, p, None);
+        assert!(out.is_empty(), "{p:?} names no topic and must be silent, got:\n{out}");
+    }
+    // A short prompt that names a concept's topic still answers.
+    let out = hook_prompt(&inside, &state, "invoice rounding?", None);
+    assert!(out.contains("decisions/0001-invoice-rounding.md"), "a named topic must answer:\n{out}");
+}
+
+#[test]
 fn g_prompt_hook_dedupes_claude_format_and_skips_home_downscan() {
     let ws = synthetic_workspace("g-dedup-home");
     let state = tempdir("g-dedup-state");

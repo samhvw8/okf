@@ -3,6 +3,7 @@
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
 ## 2026-12-04
+* 16:16 **Update**: okf hook prompt names a concept at most once per session (reset on compaction) and is silent on prompts made only of conversation words; held-out repeats 1,174 -> 0, fixture silence 0.921 -> 0.934, gold-hit 0.4048 -> 0.4029 (one conversation-only event); a stricter topic gate waits for an owner decision — [chatter-gate result](/results/2026-12-04-prompt-hook-chatter-gate.md), [hooks, spec and guide](/design/hooks-spec-guide.md)
 * 11:01 **Update**: Unified HookInput across hooks, extracted auto-detecting src/hook/transcript.rs (Claude + agy), enabled format-independent prompt dedupe, skipped built-in $HOME down-scan, and added positional bundle support for log add/index plus normalized anchor fallback in show
 
 ## 2026-12-03
