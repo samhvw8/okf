@@ -14,7 +14,7 @@ use crate::bundle::{self, LoadOpts};
 use crate::cache;
 use crate::search::{Index, Tokenizer};
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_INJECT_CHARS: usize = 2000;
@@ -56,11 +56,29 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
     if already_answered(&hi.session_id, prompt) {
         return None;
     }
+    // Concepts this session already got: never injected twice (they are still in context).
+    let seen = SessionSeen::load(&hi.session_id);
+    let rendered = render(&hi.cwd, prompt, &seen.paths)?;
+    seen.record(&rendered);
+    match format {
+        HookFormat::Claude => Some(rendered.into_bytes()),
+        HookFormat::Agy => Some(agy_inject_system_message(&rendered)),
+    }
+}
 
-    let start_dir = if hi.cwd.is_empty() {
+/// The block to inject for `prompt` at `cwd`, leaving out concepts in `seen`, or None.
+fn render(cwd: &str, prompt: &str, seen: &HashSet<String>) -> Option<String> {
+    // A prompt made only of conversation words ("ok do it", "continue") names no topic.
+    let tok = Tokenizer::new();
+    let lex = super::chatter::Lexicon::new(&tok);
+    if tok.query_terms(prompt).iter().all(|t| lex.conversation.contains(t)) {
+        return None;
+    }
+
+    let start_dir = if cwd.is_empty() {
         std::env::current_dir().ok()?
     } else {
-        PathBuf::from(hi.cwd)
+        PathBuf::from(cwd)
     };
 
     let opts = LoadOpts { ignore: true, count_ignored: false };
@@ -73,23 +91,20 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
         let set = ScopeSet { own: own.as_deref(), cwd: &scope.cwd };
         // Some only when another bundle has an anchored hit. Otherwise the own bundle
         // answers below, alone, with the same bytes as with no config.
-        if let Some(rendered) = evaluate_multi_bundle(&start_dir, &scope.roots(), prompt, opts, Some(&set)) {
-            return match format {
-                HookFormat::Claude => Some(rendered.into_bytes()),
-                HookFormat::Agy => Some(agy_inject_system_message(&rendered)),
-            };
+        if let Some(rendered) = evaluate_multi_bundle(&start_dir, &scope.roots(), prompt, opts, Some(&set), seen) {
+            return Some(rendered);
         }
     }
     let rendered = match scope.own {
         Some(bundle_root) => {
             if cache::cache_enabled() {
                 let loaded = cache::LoadedCache::open_or_build_fast(&bundle_root, opts, false).ok()?;
-                evaluate_cached(&bundle_root, &loaded, prompt)?
+                evaluate_cached(&bundle_root, &loaded, prompt, seen)?
             } else {
                 let b = bundle::load_with(&bundle_root, opts).ok()?;
                 let qs = [prompt.to_string()];
                 let idx = Index::build(&b, false, Some(&qs));
-                evaluate_uncached(&b, &idx, prompt)?
+                evaluate_uncached(&b, &idx, prompt, seen)?
             }
         }
         // A config is in effect and its set is empty: no bundle, no down-scan.
@@ -104,17 +119,10 @@ fn run_inner(input: &str, format: HookFormat) -> Option<Vec<u8>> {
             if bundles.is_empty() {
                 return None;
             }
-            evaluate_multi_bundle(&start_dir, &bundles, prompt, opts, None)?
+            evaluate_multi_bundle(&start_dir, &bundles, prompt, opts, None, seen)?
         }
     };
-
-    if rendered.is_empty() {
-        return None;
-    }
-    match format {
-        HookFormat::Claude => Some(rendered.into_bytes()),
-        HookFormat::Agy => Some(agy_inject_system_message(&rendered)),
-    }
+    (!rendered.is_empty()).then_some(rendered)
 }
 
 /// Remove `<system-reminder>...</system-reminder>` blocks from prompt text.
@@ -401,7 +409,7 @@ fn format_medium(titles: &[String]) -> String {
     format!("{header}{body}{footer}")
 }
 
-fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str) -> Option<String> {
+fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str, seen: &HashSet<String>) -> Option<String> {
     let hits = loaded.search(prompt, 10, MAX_SECS_PER_FILE);
     let top = hits.first()?;
 
@@ -425,7 +433,7 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
         Tier::High => {
             let mut order: Vec<usize> = Vec::new();
             let mut secs_by_doc: HashMap<usize, Vec<String>> = HashMap::new();
-            for h in &hits {
+            for h in hits.iter().filter(|h| !seen.contains(loaded.doc_rel(h.doc))) {
                 let entry = secs_by_doc.entry(h.doc).or_insert_with(|| {
                     order.push(h.doc);
                     Vec::new()
@@ -464,10 +472,13 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
                     sections: secs_by_doc.remove(&di).unwrap_or_default(),
                 });
             }
+            if order.is_empty() {
+                return None;
+            }
             let related = loaded.related(&hits, 3, MAX_DECISIONS);
             let mut dec_lines = Vec::new();
             for di in related {
-                if shown_docs.contains(&di) {
+                if shown_docs.contains(&di) || seen.contains(loaded.doc_rel(di)) {
                     continue;
                 }
                 let rel = loaded.doc_rel(di);
@@ -483,11 +494,11 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
             ))
         }
         Tier::Medium => {
-            let mut seen = BTreeSet::new();
+            let mut shown = BTreeSet::new();
             let mut titles = Vec::new();
             for h in &hits {
                 let rel = loaded.doc_rel(h.doc);
-                if !seen.insert(rel.to_string()) {
+                if seen.contains(rel) || !shown.insert(rel.to_string()) {
                     continue;
                 }
                 let dm = loaded.doc_meta(h.doc);
@@ -497,12 +508,15 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
                     break;
                 }
             }
+            if titles.is_empty() {
+                return None;
+            }
             Some(format_medium(&titles))
         }
     }
 }
 
-fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<String> {
+fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str, seen: &HashSet<String>) -> Option<String> {
     let hits = idx.search(b, prompt, 10, MAX_SECS_PER_FILE);
     let top = hits.first()?;
 
@@ -525,7 +539,7 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<St
         Tier::High => {
             let mut order: Vec<usize> = Vec::new();
             let mut secs_by_doc: HashMap<usize, Vec<String>> = HashMap::new();
-            for h in &hits {
+            for h in hits.iter().filter(|h| !seen.contains(&b.docs[h.doc].rel)) {
                 let entry = secs_by_doc.entry(h.doc).or_insert_with(|| {
                     order.push(h.doc);
                     Vec::new()
@@ -559,10 +573,13 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<St
                     sections: secs_by_doc.remove(&di).unwrap_or_default(),
                 });
             }
+            if order.is_empty() {
+                return None;
+            }
             let related = idx.related(b, &hits, 3, MAX_DECISIONS);
             let mut dec_lines = Vec::new();
             for di in related {
-                if shown_docs.contains(&di) {
+                if shown_docs.contains(&di) || seen.contains(&b.docs[di].rel) {
                     continue;
                 }
                 let d = &b.docs[di];
@@ -577,11 +594,11 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<St
             ))
         }
         Tier::Medium => {
-            let mut seen = BTreeSet::new();
+            let mut shown = BTreeSet::new();
             let mut titles = Vec::new();
             for h in &hits {
                 let d = &b.docs[h.doc];
-                if !seen.insert(d.rel.clone()) {
+                if seen.contains(&d.rel) || !shown.insert(d.rel.clone()) {
                     continue;
                 }
                 let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
@@ -589,6 +606,9 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str) -> Option<St
                 if titles.len() >= MAX_MEDIUM_FILES {
                     break;
                 }
+            }
+            if titles.is_empty() {
+                return None;
             }
             Some(format_medium(&titles))
         }
@@ -648,6 +668,7 @@ fn evaluate_multi_bundle(
     prompt: &str,
     opts: LoadOpts,
     set: Option<&ScopeSet>,
+    seen: &HashSet<String>,
 ) -> Option<String> {
     let tok0 = Tokenizer::new();
     let q_terms = tok0.query_terms(prompt);
@@ -764,7 +785,7 @@ fn evaluate_multi_bundle(
         return None;
     }
     if set.is_some() {
-        return select_scoped(all, q_terms.len());
+        return select_scoped(all, q_terms.len(), seen);
     }
     // Sort by decision+field relevance and raw BM25 score.
     all.sort_by(|a, b| {
@@ -799,6 +820,9 @@ fn evaluate_multi_bundle(
     let mut picked: Vec<&MultiCandidate> = Vec::new();
     let mut left = 0usize;
     for (c, _) in all.iter().zip(&tiers).filter(|(_, t)| **t != Tier::Silent) {
+        if seen.contains(&c.display_path) {
+            continue;
+        }
         if picked.len() >= if high { MAX_HIGH_FILES } else { MAX_MEDIUM_FILES } {
             left += 1;
             continue;
@@ -847,12 +871,13 @@ const MAX_OWN_FILES_WITH_OTHERS: usize = 3;
 ///   bundle takes at most MAX_OWN_FILES_WITH_OTHERS of them when another bundle has a hit.
 /// - Wording: HIGH when the best shown concept is HIGH (the own top hit, or any shown
 ///   concept of another bundle), else MEDIUM.
-fn select_scoped(all: Vec<MultiCandidate>, q_term_count: usize) -> Option<String> {
+fn select_scoped(all: Vec<MultiCandidate>, q_term_count: usize, seen: &HashSet<String>) -> Option<String> {
     let tier_of = |c: &MultiCandidate| classify_tier(c.score, q_term_count, c.doc_count, c.sig);
     let (own, mut others): (Vec<MultiCandidate>, Vec<MultiCandidate>) = all.into_iter().partition(|c| c.own);
     let own_tier = own.first().map(tier_of).unwrap_or(Tier::Silent);
-    let own: Vec<MultiCandidate> = if own_tier == Tier::Silent { Vec::new() } else { own };
-    others.retain(|c| multi_qualifies(tier_of(c), c));
+    let mut own: Vec<MultiCandidate> = if own_tier == Tier::Silent { Vec::new() } else { own };
+    own.retain(|c| !seen.contains(&c.display_path));
+    others.retain(|c| multi_qualifies(tier_of(c), c) && !seen.contains(&c.display_path));
     if others.is_empty() {
         // Nothing to merge: the caller runs the single-bundle path on the own bundle.
         return None;
@@ -923,9 +948,7 @@ fn already_answered(session_id: &str, prompt: &str) -> bool {
     if session_id.is_empty() {
         return false;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    session_id.hash(&mut h);
-    let conv_key = format!("{:016x}", h.finish());
+    let conv_key = conv_key(session_id);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prompt.hash(&mut h);
     let prompt_key = format!("{:016x}", h.finish());
@@ -938,4 +961,75 @@ fn already_answered(session_id: &str, prompt: &str) -> bool {
         let _ = std::fs::write(&path, &prompt_key);
     }
     false
+}
+
+/// State file name of a session under `state_root()/prompt`.
+fn conv_key(session_id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    session_id.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn seen_path(session_id: &str) -> PathBuf {
+    PathBuf::from(super::state_root()).join("prompt").join(format!("{}.seen", conv_key(session_id)))
+}
+
+/// The concept paths this hook already injected in a session, as printed (one per line in
+/// `state_root()/prompt/<key>.seen`). No session id or an unreadable file: an empty set,
+/// so the hook answers as before; a write error loses only the record.
+struct SessionSeen {
+    session_id: String,
+    paths: HashSet<String>,
+}
+
+impl SessionSeen {
+    fn load(session_id: &str) -> Self {
+        let paths = if session_id.is_empty() {
+            HashSet::new()
+        } else {
+            std::fs::read_to_string(seen_path(session_id))
+                .map(|t| t.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        SessionSeen { session_id: session_id.to_string(), paths }
+    }
+
+    /// Append the paths a rendered block shows.
+    fn record(&self, rendered: &str) {
+        if self.session_id.is_empty() {
+            return;
+        }
+        let new: Vec<String> = shown_paths(rendered).into_iter().filter(|p| !self.paths.contains(p)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let path = seen_path(&self.session_id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(format!("{}\n", new.join("\n")).as_bytes());
+        }
+    }
+}
+
+/// Paths of the entries in a rendered block: lines `- <path>[#section] — ...`.
+fn shown_paths(rendered: &str) -> Vec<String> {
+    rendered
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter_map(|l| l.split(" — ").next())
+        .map(|p| p.split('#').next().unwrap_or(p).to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Forget what a session was shown. After a compaction the injected blocks are gone from
+/// the context, so the concepts may be shown again (`okf hook session-start`, source compact).
+pub(super) fn forget_session(session_id: &str) {
+    if !session_id.is_empty() {
+        let _ = std::fs::remove_file(seen_path(session_id));
+    }
 }

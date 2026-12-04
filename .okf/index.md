@@ -14,6 +14,7 @@ okf_version: '0.2'
 
 # Results
 
+* [Prompt-hook chatter silence and session dedupe](results/2026-12-04-prompt-hook-chatter-gate.md) - 2026-12-04: session dedupe and conversation-word silence ship (held-out repeats 1,174 -> 0); a topic-evidence gate reaches 0.98 silence but lowers held-out gold-hit and waits for an owner decision.
 * [Ranking ceiling](results/2026-12-01-ranking-ceiling.md) - 2026-12-01: lexical ranking changes do not hold on a fresh holdout; a usage prior and embeddings do, and need an owner decision.
 * [okf vs the tools it replaced](results/2026-11-30-okf-vs-old-tools.md) - 2026-11-30: okf find vs grep, okf validate vs okf_validate.py, okf hooks vs the bash hooks.
 * [Prompt-hook gate threshold sweep (dev split)](results/2026-11-29-prompt-hook-gate-sweep.md) - 2026-11-29: Dev-split sweep of `okf hook prompt` thresholds (`P5` raises dev gold-hit from 0.157 to 0.385 at 0.958 no-gold silence).
