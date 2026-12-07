@@ -1,25 +1,34 @@
-//! Port of okf_validate.py (OKF v0.2 conformance): the same checks, messages,
-//! exit codes, plain output and JSON. `--migrate` and `--fix-log-order` rewrite
-//! files in place, as the Python tool does (LF written, BOM dropped).
+//! OKF v0.3 conformance validator, migrator, and timeline repairer.
+//! `--migrate`, `--fix-log-order`, and `--fix-timelines` rewrite files in place
+//! (LF written, BOM dropped).
 
 use crate::pyc::{self, json_str, path_str, splitlines, strip, lstrip_bom, universal_newlines};
 use crate::yaml11::{self, LoadError, Yv};
 use anyhow::{Result, anyhow};
+use chrono::{NaiveDate, NaiveTime};
 use regex::{Captures, Regex};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-const OKF_VERSION: &str = "0.2";
+const OKF_VERSION: &str = "0.3";
 const RECOMMENDED: [&str; 3] = ["title", "description", "tags"];
 const STATUS_VALUES: [&str; 3] = ["draft", "stable", "deprecated"];
+const ROOT_KEYS: [&str; 6] = ["okf_version", "title", "description", "license", "upkeep", "recursive"];
 const MIGRATE_ACTOR: &str = "process:okf-migrate";
 
-static RFC3339: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?\n?$").unwrap());
-static ISO_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\n?$").unwrap());
+static RFC3339: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:([Zz])|([+-])(\d{2}):?(\d{2})))?\n?$").unwrap());
+static TS_NO_OFFSET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\n?$").unwrap());
+static ISO_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{2})-(\d{2})\n?$").unwrap());
+static DATE_LIKE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\d+[/.-]\d+[/.-]\d+|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+\d{4})"
+    )
+    .unwrap()
+});
 static ACTOR_SHAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[^\s:/]+:\S+|\S+/\S+)\n?$").unwrap());
-static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9+.-]*://").unwrap());
+static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
 static CITATIONS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^#{1,6}[ \t]+Citations[ \t]*$").unwrap());
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^#{1,6}[ \t]").unwrap());
 static FOOTNOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\^([^\]\s]+)\]").unwrap());
@@ -27,7 +36,7 @@ static FOOTNOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\^([^\]\s]+)\
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#).unwrap());
 static MD_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#).unwrap());
 static TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^timestamp:[ \t]*(.+?)[ \t]*$").unwrap());
-static OKF_VERSION_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^(okf_version:[ \t]*)["']?0\.1["']?[ \t]*$"#).unwrap());
+static OKF_VERSION_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^(okf_version:[ \t]*)(?:"0\.[12]"|'0\.[12]'|0\.[12])([ \t]+#.*|[ \t]*)$"#).unwrap());
 
 #[derive(Default)]
 struct Report {
@@ -259,20 +268,84 @@ fn check_actor(actor_raw: &str, where_: &str, rel: &str, r: &mut Report) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsError {
+    NoOffset,
+    Impossible,
+    Invalid,
+}
+
+fn parse_iso_date_only(s: &str) -> Option<NaiveDate> {
+    let caps = ISO_DATE.captures(strip(s))?;
+    let y: i32 = caps[1].parse().ok()?;
+    let m: u32 = caps[2].parse().ok()?;
+    let d: u32 = caps[3].parse().ok()?;
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+fn parse_timestamp_utc(s: &str) -> std::result::Result<i64, TsError> {
+    let trimmed = strip(s);
+    let Some(caps) = RFC3339.captures(trimmed) else {
+        return Err(if TS_NO_OFFSET.is_match(trimmed) { TsError::NoOffset } else { TsError::Invalid });
+    };
+    let y: i32 = caps[1].parse().map_err(|_| TsError::Invalid)?;
+    let m: u32 = caps[2].parse().map_err(|_| TsError::Invalid)?;
+    let d: u32 = caps[3].parse().map_err(|_| TsError::Invalid)?;
+    let date = NaiveDate::from_ymd_opt(y, m, d).ok_or(TsError::Impossible)?;
+    let Some(hh_m) = caps.get(4) else {
+        let dt = date.and_hms_opt(0, 0, 0).ok_or(TsError::Impossible)?;
+        return Ok(dt.and_utc().timestamp());
+    };
+    let hh: u32 = hh_m.as_str().parse().map_err(|_| TsError::Invalid)?;
+    let mm: u32 = caps.get(5).unwrap().as_str().parse().map_err(|_| TsError::Invalid)?;
+    let ss: u32 = caps.get(6).map(|m| m.as_str().parse().unwrap_or(99)).unwrap_or(0);
+    if hh > 23 || mm > 59 || ss > 60 {
+        return Err(TsError::Impossible);
+    }
+    let time = NaiveTime::from_hms_opt(hh, mm, ss.min(59)).ok_or(TsError::Impossible)?;
+    let base_utc = date.and_time(time).and_utc().timestamp() + if ss == 60 { 1 } else { 0 };
+    if caps.get(7).is_some() {
+        return Ok(base_utc);
+    }
+    let sign = if caps.get(8).is_some_and(|m| m.as_str() == "-") { -1i64 } else { 1i64 };
+    let tzh: i64 = caps.get(9).unwrap().as_str().parse().map_err(|_| TsError::Invalid)?;
+    let tzm: i64 = caps.get(10).unwrap().as_str().parse().map_err(|_| TsError::Invalid)?;
+    if tzh > 23 || tzm > 59 {
+        return Err(TsError::Impossible);
+    }
+    Ok(base_utc - sign * (tzh * 3600 + tzm * 60))
+}
+
 fn check_instant(value: Option<&Yv>, where_: &str, rel: &str, r: &mut Report) {
     if let Some(v) = value {
         let s = v.py_str();
-        if !RFC3339.is_match(strip(&s)) {
-            r.warn(rel, &format!("§5.2 `{}` `{}` is not an RFC 3339 timestamp", where_, s));
+        match parse_timestamp_utc(&s) {
+            Ok(_) => {}
+            Err(TsError::NoOffset) => {
+                r.warn(
+                    rel,
+                    &format!("§5 `{}` `{}` lacks the required offset (`Z` or `±HH:MM`)", where_, s),
+                );
+            }
+            Err(TsError::Impossible) => {
+                r.warn(
+                    rel,
+                    &format!("§5 `{}` `{}` has the shape of a timestamp but names no real date, time or instant", where_, s),
+                );
+            }
+            Err(TsError::Invalid) => {
+                r.warn(rel, &format!("§5.2 `{}` `{}` is not an RFC 3339 timestamp", where_, s));
+            }
         }
     }
 }
 
 fn check_trust(meta: &Yv, rel: &str, r: &mut Report) {
+    let mut gen_utc: Option<i64> = None;
     match nn(meta.get("generated")) {
         None => {
             if has(meta, "timestamp") {
-                r.warn(rel, "legacy v0.1 `timestamp`: v0.2 records the last content change as `generated: {by, at}` (§13.1)");
+                r.warn(rel, "legacy v0.1 `timestamp`: v0.2 and later record the last content change as `generated: {by, at}` (Appendix B)");
             } else {
                 r.warn(rel, "recommended field `generated` is absent (§5.2)");
             }
@@ -286,7 +359,11 @@ fn check_trust(meta: &Yv, rel: &str, r: &mut Report) {
                 r.warn(rel, "§5.2 `generated.by` is required within `generated`");
             } else {
                 check_actor(&by, "generated.by", rel, r);
-                check_instant(nn(genr.get("at")), "generated.at", rel, r);
+                let gen_at = nn(genr.get("at"));
+                check_instant(gen_at, "generated.at", rel, r);
+                if let Some(v) = gen_at {
+                    gen_utc = parse_timestamp_utc(&v.py_str()).ok();
+                }
             }
         }
     }
@@ -309,22 +386,51 @@ fn check_trust(meta: &Yv, rel: &str, r: &mut Report) {
             continue;
         }
         check_actor(&by, &format!("verified[{}].by", i), rel, r);
-        check_instant(nn(entry.get("at")), &format!("verified[{}].at", i), rel, r);
+        match nn(entry.get("at")) {
+            None => {
+                r.warn(
+                    rel,
+                    &format!("§5.2 `verified[{}]` has no `at`: both `by` and `at` are REQUIRED", i),
+                );
+            }
+            Some(at_val) => {
+                check_instant(Some(at_val), &format!("verified[{}].at", i), rel, r);
+                if let (Some(gt), Ok(vt)) = (gen_utc, parse_timestamp_utc(&at_val.py_str())) {
+                    if vt < gt {
+                        r.warn(
+                            rel,
+                            &format!("§5.3 `verified[{}].at` precedes `generated.at`: only current verifications count toward the trust tier", i),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
-fn check_lifecycle(meta: &Yv, rel: &str, r: &mut Report) -> Result<()> {
+fn check_lifecycle(meta: &Yv, dir_abs: &Path, bundle_abs: &Path, rel: &str, legacy: bool, r: &mut Report) -> Result<()> {
+    let mut is_deprecated = false;
     if let Some(status) = nn(meta.get("status")) {
         match status {
-            Yv::Str(s) if STATUS_VALUES.contains(&s.as_str()) => {}
+            Yv::Str(s) if STATUS_VALUES.contains(&s.as_str()) => {
+                is_deprecated = s == "deprecated";
+            }
             Yv::Seq(_) => return Err(anyhow!("TypeError: unhashable type: 'list'")),
             Yv::Map(_) => return Err(anyhow!("TypeError: unhashable type: 'dict'")),
             other => r.warn(rel, &format!("§5.4 unknown `status` `{}` (expected deprecated|draft|stable)", other.py_str())),
         }
     }
+    if let Some(sup) = nn(meta.get("superseded_by")) {
+        if !strip(&sup.py_str()).is_empty() {
+            if !is_deprecated {
+                r.warn(rel, "§5.4 `superseded_by` has meaning only with `status: deprecated`");
+            }
+            check_path_field("superseded_by", Some(sup), dir_abs, bundle_abs, rel, legacy, r);
+        }
+    }
     if let Some(stale) = nn(meta.get("stale_after")) {
         let s = stale.py_str();
-        if !RFC3339.is_match(&s) {
+        if parse_timestamp_utc(&s).is_err() {
             r.warn(rel, &format!("§5.5 `stale_after` `{}` is not an ISO 8601 datetime (a bare date is tolerated)", s));
         }
     }
@@ -345,7 +451,7 @@ fn check_window(window: Option<&Yv>, where_: &str, rel: &str, r: &mut Report) {
             None => r.warn(rel, &format!("§5.1 `{}` `usage_window` is missing `{}`", where_, bound)),
             Some(v) => {
                 let s = v.py_str();
-                if !RFC3339.is_match(&s) {
+                if parse_timestamp_utc(&s).is_err() {
                     r.warn(rel, &format!("§5.1 `{}` `usage_window.{}` `{}` is not an ISO 8601 datetime (a bare date is tolerated)", where_, bound, s));
                 }
             }
@@ -355,7 +461,7 @@ fn check_window(window: Option<&Yv>, where_: &str, rel: &str, r: &mut Report) {
 
 fn check_sources(meta: &Yv, body: &str, rel: &str, r: &mut Report) {
     if CITATIONS.is_match(body) {
-        r.warn(rel, "legacy v0.1 `# Citations` body list: v0.2 records provenance in the `sources` frontmatter (§13.1)");
+        r.warn(rel, "legacy v0.1 `# Citations` body list: v0.2 and later record provenance in the `sources` frontmatter (Appendix B)");
     }
     let srcs = match nn(meta.get("sources")) {
         None => return,
@@ -395,7 +501,7 @@ fn check_sources(meta: &Yv, body: &str, rel: &str, r: &mut Report) {
         check_window(window, &format!("sources[{}]", i), rel, r);
         if let Some(lm) = nn(src.get("last_modified")) {
             let s = lm.py_str();
-            if !RFC3339.is_match(&s) {
+            if parse_timestamp_utc(&s).is_err() {
                 r.warn(rel, &format!("§5.1 `sources[{}].last_modified` `{}` is not an ISO 8601 datetime (a bare date is tolerated)", i, s));
             }
         }
@@ -424,10 +530,92 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
-fn check_computation(meta: &Yv, dir_abs: &Path, bundle_abs: &Path, rel: &str, r: &mut Report) {
+fn check_path_field(
+    where_: &str,
+    target_val: Option<&Yv>,
+    dir_abs: &Path,
+    bundle_abs: &Path,
+    rel: &str,
+    legacy: bool,
+    r: &mut Report,
+) {
+    let Some(target) = nn(target_val) else { return };
+    let t_raw = strip(&target.py_str()).to_string();
+    if t_raw.is_empty() || SCHEME.is_match(&t_raw) || t_raw.starts_with("mailto:") {
+        return;
+    }
+    let bare = t_raw.split('#').next().unwrap_or("");
+    if bare.is_empty() {
+        return;
+    }
+    if bare.starts_with('/') {
+        let candidate = lexical(&bundle_abs.join(bare.trim_start_matches('/')));
+        if candidate.starts_with(bundle_abs) && !candidate.exists() {
+            r.warn(rel, &format!("§6.2 `{}` points at `{}`, which does not exist", where_, bare));
+        }
+        return;
+    }
+    let rel_cand = lexical(&dir_abs.join(bare));
+    if !rel_cand.starts_with(bundle_abs) {
+        return;
+    }
+    if rel_cand.exists() {
+        return;
+    }
+    let root_cand = lexical(&bundle_abs.join(bare));
+    if root_cand.starts_with(bundle_abs) && root_cand.exists() {
+        if legacy {
+            r.warn(
+                rel,
+                &format!(
+                    "§6.2 `{}` `{}` resolves only from the bundle root (the v0.2 reading, kept by the §12.1 fallback): v0.3 resolves a bare value from the file's directory, so `/{}` is required to keep this meaning under v0.3",
+                    where_, bare, bare
+                ),
+            );
+        } else {
+            r.warn(
+                rel,
+                &format!(
+                    "§6.2 `{}` `{}` names no file from this file's directory. Both path forms are valid (§13.2): if the bundle-root file is meant, did you mean `/{}`?",
+                    where_, bare, bare
+                ),
+            );
+        }
+        return;
+    }
+    r.warn(rel, &format!("§6.2 `{}` points at `{}`, which does not exist", where_, bare));
+}
+
+fn check_computation(meta: &Yv, dir_abs: &Path, bundle_abs: &Path, rel: &str, legacy: bool, r: &mut Report) {
     let runtime = sv_default(meta.get("runtime"), "");
     if strip(&runtime).is_empty() {
         r.warn(rel, "§10.2 an Attested Computation concept requires `runtime`");
+    }
+    if let Some(params) = nn(meta.get("parameters")) {
+        let entries: Vec<&Yv> = match params {
+            Yv::Map(_) => vec![params],
+            Yv::Seq(items) => items.iter().collect(),
+            _ => {
+                r.warn(rel, "§10.2 `parameters` must be a list of `{name, type, required}`");
+                Vec::new()
+            }
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            let mut missing = Vec::new();
+            for key in ["name", "type"] {
+                let ok = entry.is_map()
+                    && nn(entry.get(key)).is_some_and(|v| !strip(&v.py_str()).is_empty());
+                if !ok {
+                    missing.push(format!("`{key}`"));
+                }
+            }
+            if !missing.is_empty() {
+                r.warn(
+                    rel,
+                    &format!("§10.2 `parameters[{}]` needs `name` and `type` (missing {})", i, missing.join(", ")),
+                );
+            }
+        }
     }
     let mut fields: Vec<(String, Option<&Yv>)> = vec![("computation".to_string(), meta.get("computation"))];
     for key in ["executor", "attester"] {
@@ -438,45 +626,34 @@ fn check_computation(meta: &Yv, dir_abs: &Path, bundle_abs: &Path, rel: &str, r:
         }
     }
     for (where_, target) in fields {
-        let target = match nn(target) {
-            None => continue,
-            Some(t) => t,
-        };
-        let t = strip(&target.py_str()).to_string();
-        if t.is_empty() || SCHEME.is_match(&t) || t.starts_with("mailto:") {
-            continue;
-        }
-        let candidate = if t.starts_with('/') {
-            lexical(&bundle_abs.join(t.trim_start_matches('/')))
-        } else {
-            lexical(&dir_abs.join(&t))
-        };
-        let inside = candidate.starts_with(bundle_abs);
-        if inside && !candidate.exists() {
-            r.warn(rel, &format!("§6.2 `{}` points at `{}`, which does not exist", where_, t));
-        }
+        check_path_field(&where_, target, dir_abs, bundle_abs, rel, legacy, r);
     }
 }
 
-fn check_concept(path: &Path, rel: &str, bundle_abs: &Path, dir_abs: &Path, r: &mut Report) -> Result<()> {
-    r.concepts += 1;
-    let Some(text) = read_text(path, rel, r) else { return Ok(()) };
+/// True when `path` is a concept `.md` file (or any `.md` with `type`) — returns whether it is a concept.
+fn check_concept(path: &Path, rel: &str, bundle_abs: &Path, dir_abs: &Path, legacy: bool, r: &mut Report) -> Result<bool> {
+    let Some(text) = read_text(path, rel, r) else { return Ok(false) };
     let (raw, body) = split_frontmatter(&text);
     let Some(raw) = raw else {
-        r.err(rel, "§11.1 no parseable YAML frontmatter block (every non-reserved `.md` in a bundle is a concept: add frontmatter with a `type` field, or move the file outside the bundle)");
-        return Ok(());
+        r.warn(rel, "§3.2 no frontmatter: skipped as a non-concept (add frontmatter with a `type` to make it one)");
+        return Ok(false);
     };
-    let meta = match yaml11::safe_load(&raw) {
+    let meta = match yaml11::safe_load_strict(&raw) {
+        Ok(Yv::Null) => Yv::Map(Vec::new()),
         Ok(m) => m,
         Err(LoadError::Yaml(e)) => {
-            r.err(rel, &format!("§11.1 frontmatter is not valid YAML: {}", e).replace('\n', " "));
-            return Ok(());
+            if e.starts_with("duplicate key ") {
+                r.err(rel, &format!("§4 frontmatter has a {e} (YAML 1.2 requires unique keys)"));
+            } else {
+                r.err(rel, &format!("§11.1 frontmatter is not valid YAML: {}", e).replace('\n', " "));
+            }
+            return Ok(false);
         }
         Err(LoadError::Fatal(e)) => return Err(anyhow!(e)),
     };
     if !meta.is_map() {
         r.err(rel, "§11.1 frontmatter must be a YAML mapping");
-        return Ok(());
+        return Ok(false);
     }
     let type_val = meta.get("type");
     let type_str = match type_val {
@@ -484,22 +661,48 @@ fn check_concept(path: &Path, rel: &str, bundle_abs: &Path, dir_abs: &Path, r: &
         _ => None,
     };
     if type_str.is_none() {
-        r.err(rel, "§11.2 missing or empty required `type` field");
+        r.warn(rel, "§3.2 frontmatter has no non-empty string `type`: skipped as a non-concept");
+        return Ok(false);
     }
+    r.concepts += 1;
     for key in RECOMMENDED {
         if !has(&meta, key) {
             r.warn(rel, &format!("recommended field `{}` is absent (§4.1)", key));
         }
     }
     check_trust(&meta, rel, r);
-    check_lifecycle(&meta, rel, r)?;
+    check_lifecycle(&meta, dir_abs, bundle_abs, rel, legacy, r)?;
     check_sources(&meta, &body, rel, r);
     if let Some(t) = &type_str {
         if strip(t) == "Attested Computation" {
-            check_computation(&meta, dir_abs, bundle_abs, rel, r);
+            check_computation(&meta, dir_abs, bundle_abs, rel, legacy, r);
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn parse_semver_pair(s: &str) -> Option<(u32, u32)> {
+    let s = strip(s).trim_start_matches(['v', 'V']);
+    let mut parts = s.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn bundle_is_legacy(bundle: &Path) -> bool {
+    let idx = bundle.join("index.md");
+    let Ok(bytes) = fs::read(&idx) else { return true };
+    let Ok(text) = pyc::decode_utf8_py(&bytes) else { return true };
+    let text = lstrip_bom(&universal_newlines(text)).to_string();
+    let (Some(raw), _) = split_frontmatter(&text) else { return true };
+    let Ok(meta) = yaml11::safe_load_strict(&raw) else { return true };
+    let Some(declared) = nn(meta.get("okf_version")) else { return true };
+    match parse_semver_pair(&declared.py_str()) {
+        Some((maj, min)) => (maj, min) <= (0, 2),
+        None => false,
+    }
 }
 
 fn check_index(path: &Path, rel: &str, is_root: bool, r: &mut Report) -> Result<()> {
@@ -507,37 +710,63 @@ fn check_index(path: &Path, rel: &str, is_root: bool, r: &mut Report) -> Result<
     let Some(text) = read_text(path, rel, r) else { return Ok(()) };
     let (raw, _) = split_frontmatter(&text);
     let Some(raw) = raw else { return Ok(()) };
-    if !is_root {
-        r.warn(rel, "§8 index.md should contain no frontmatter");
-        return Ok(());
-    }
-    let loaded = match yaml11::safe_load(&raw) {
+    let loaded = match yaml11::safe_load_strict(&raw) {
         Ok(m) => m,
-        Err(LoadError::Yaml(_)) => {
-            r.warn(rel, "§12 root index.md frontmatter is not valid YAML");
-            Yv::Null
+        Err(LoadError::Yaml(e)) => {
+            if is_root {
+                if e.starts_with("duplicate key ") {
+                    r.err(rel, &format!("§4 frontmatter has a {e} (YAML 1.2 requires unique keys)"));
+                } else {
+                    r.err(rel, &format!("§11.1 root index.md frontmatter is not valid YAML: {}", e).replace('\n', " "));
+                }
+            } else {
+                r.err(rel, "§11.1 the leading `---` block is not a YAML mapping, and an index.md below the bundle root has no frontmatter (§8): remove it");
+            }
+            return Ok(());
         }
         Err(LoadError::Fatal(e)) => return Err(anyhow!(e)),
     };
+    if !is_root {
+        match &loaded {
+            Yv::Null => return Ok(()), // empty `---` rules
+            Yv::Map(_) => {
+                if has(&loaded, "okf_version") {
+                    r.err(rel, "§8 an index.md below the bundle root has no frontmatter, and this one declares `okf_version`: it looks like a nested bundle root, so validate that directory separately (§11.1 rule 2)");
+                } else {
+                    r.err(rel, "§8 an index.md below the bundle root has no frontmatter: remove the block (§11.1 rule 2)");
+                }
+            }
+            _ => {
+                r.err(rel, "§11.1 the leading `---` block is not a YAML mapping, and an index.md below the bundle root has no frontmatter (§8): remove it");
+            }
+        }
+        return Ok(());
+    }
     // `yaml.safe_load(raw) or {}`: a falsy document becomes an empty mapping.
     let meta = if loaded.truthy() { loaded } else { Yv::Map(Vec::new()) };
     let Yv::Map(pairs) = &meta else {
-        // set(meta) and meta.get() on a non-mapping raise in the Python tool.
         return Err(anyhow!("AttributeError: non-mapping root index.md frontmatter"));
     };
     let mut extra: Vec<Yv> = pairs
         .iter()
         .map(|(k, _)| k.clone())
-        .filter(|k| !matches!(k, Yv::Str(s) if ["okf_version", "upkeep", "recursive"].contains(&s.as_str())))
+        .filter(|k| !matches!(k, Yv::Str(s) if ROOT_KEYS.contains(&s.as_str()) || s.starts_with("x-")))
         .collect();
     if !extra.is_empty() {
         let sorted = sort_keys(&mut extra)?;
-        r.warn(rel, &format!("§12 root index.md frontmatter may only carry `okf_version`, `upkeep`, `recursive` (found {})", sorted.py_repr()));
+        r.warn(rel, &format!("§8.1 root index.md frontmatter has unknown key(s) {}: name extensions `x-<producer>-<name>` (§4.1)", sorted.py_repr()));
     }
     if let Some(declared) = nn(meta.get("okf_version")) {
         let s = declared.py_str();
         if s != OKF_VERSION {
-            r.warn(rel, &format!("§12 bundle declares `okf_version: \"{}\"`; checked against v{}", s, OKF_VERSION));
+            match parse_semver_pair(&s) {
+                Some((maj, min)) if (maj, min) <= (0, 2) => {
+                    r.warn(rel, &format!("§12.1 bundle declares `okf_version: \"{}\"`, older than v{}: checked as v{} with §12.1 fallbacks", s, OKF_VERSION, OKF_VERSION));
+                }
+                _ => {
+                    r.warn(rel, &format!("§12 bundle declares `okf_version: \"{}\"`; checked against v{}", s, OKF_VERSION));
+                }
+            }
         }
     }
     Ok(())
@@ -566,17 +795,42 @@ fn sort_keys(keys: &mut [Yv]) -> Result<Yv> {
 fn check_log(path: &Path, rel: &str, r: &mut Report) {
     r.logs += 1;
     let Some(text) = read_text(path, rel, r) else { return };
-    if split_frontmatter(&text).0.is_some() {
-        r.warn(rel, "§9 log.md should contain no frontmatter");
+    let (raw, mut body) = split_frontmatter(&text);
+    if let Some(raw) = raw {
+        match yaml11::safe_load_strict(&raw) {
+            Ok(Yv::Null) => body = text.clone(), // leading `---` rules
+            Ok(Yv::Map(_)) => r.err(rel, "§9 log.md has no frontmatter: remove the block (§11.1 rule 2)"),
+            _ => r.err(rel, "§11.1 the leading `---` block is not a YAML mapping, and log.md has no frontmatter (§9): remove it"),
+        }
     }
     let mut dates: Vec<String> = Vec::new();
-    for line in splitlines(&text, false) {
+    let mut fence: Option<&str> = None;
+    for line in splitlines(&body, false) {
+        let m = fence_run(line);
+        if let Some(open) = fence {
+            if let Some((s, e)) = m {
+                let run = &line[s..e];
+                if run.as_bytes()[0] == open.as_bytes()[0] && run.len() >= open.len() && strip(&line[e..]).is_empty() {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((s, e)) = m {
+            let run = &line[s..e];
+            if !(run.starts_with('`') && line[e..].contains('`')) {
+                fence = Some(run);
+                continue;
+            }
+        }
         if let Some(rest) = line.strip_prefix("## ") {
             let heading = strip(rest);
-            if !ISO_DATE.is_match(heading) {
-                r.warn(rel, &format!("§9 date heading `{}` is not ISO 8601 YYYY-MM-DD", heading));
-            } else {
+            if ISO_DATE.is_match(heading) && parse_iso_date_only(heading).is_some() {
                 dates.push(heading.to_string());
+            } else if DATE_LIKE_HEADING.is_match(heading) {
+                r.err(rel, &format!("§9 date heading `{}` is not an ISO 8601 `YYYY-MM-DD` date (§11.1 rule 2)", heading));
+            } else {
+                r.warn(rel, &format!("§9 heading `## {}` is not a `YYYY-MM-DD` date heading: §9 groups log.md entries under ISO 8601 date headings", heading));
             }
         }
     }
@@ -688,6 +942,14 @@ fn check_links(bundle_abs: &Path, files: &[(PathBuf, String)], r: &mut Report) {
                 }
             };
             if !existing.contains(&resolved) {
+                let on_disk = if t.starts_with('/') {
+                    bundle_abs.join(t.trim_start_matches('/'))
+                } else {
+                    resolve_path_py(&dir_abs, t)
+                };
+                if on_disk.starts_with(bundle_abs) && on_disk.is_file() {
+                    continue;
+                }
                 r.warn(rel, &format!("cross-link target not found: `{}` (tolerated under §6.1)", target));
             }
         }
@@ -714,11 +976,16 @@ fn walk_md(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
             Err(e) => return Err(e.into()),
         };
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if fname_str.starts_with('.') {
+            continue;
+        }
         let p = entry.path();
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             walk_md(&p, out)?;
         }
-        if entry.file_name().to_string_lossy().ends_with(".md") {
+        if fname_str.ends_with(".md") {
             out.push(p);
         }
     }
@@ -744,23 +1011,24 @@ fn md_files(bundle: &Path) -> Result<Vec<(PathBuf, String)>> {
 fn validate_report(bundle: &Path) -> Result<Report> {
     let mut r = Report::default();
     let bundle_abs = fs::canonicalize(bundle)?;
+    let legacy = bundle_is_legacy(&bundle_abs);
     let files = md_files(bundle)?;
     for (path, rel) in &files {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let parent_rel = rel.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let dir_abs = bundle_abs.join(parent_rel);
-        let kind = if name == "index.md" {
+        let (kind, check_tl) = if name == "index.md" {
             check_index(path, rel, !rel.contains('/'), &mut r)?;
-            crate::timeline::Kind::Index
+            (crate::timeline::Kind::Index, true)
         } else if name == "log.md" {
             check_log(path, rel, &mut r);
-            crate::timeline::Kind::Log
+            (crate::timeline::Kind::Log, true)
         } else {
-            check_concept(path, rel, &bundle_abs, &dir_abs, &mut r)?;
-            crate::timeline::Kind::Concept
+            let is_concept = check_concept(path, rel, &bundle_abs, &dir_abs, legacy, &mut r)?;
+            (crate::timeline::Kind::Concept, is_concept)
         };
         // Timelines are newest first (okf guide): not part of the Python validator.
-        if cfg!(feature = "python-parity") {
+        if cfg!(feature = "python-parity") || !check_tl {
             continue;
         }
         if let Ok(text) = fs::read_to_string(path) {
@@ -773,14 +1041,14 @@ fn validate_report(bundle: &Path) -> Result<Report> {
     Ok(r)
 }
 
-/// migrate_text: rewrite one file's v0.1 constructs. None when nothing changes.
+/// migrate_text: rewrite one file's v0.1/v0.2 constructs. None when nothing changes.
 fn migrate_text(text: &str, is_root_index: bool) -> Result<Option<String>> {
     let (raw, body) = match split_frontmatter(text) {
         (Some(raw), body) => (raw, body),
         _ => return Ok(None),
     };
     if is_root_index {
-        let replacement = format!("${{1}}\"{}\"", OKF_VERSION);
+        let replacement = format!("${{1}}\"{}\"${{2}}", OKF_VERSION);
         let new_raw = OKF_VERSION_LINE.replacen(&raw, 1, replacement.as_str()).into_owned();
         return Ok(if new_raw == raw { None } else { Some(format!("---\n{}---\n{}", new_raw, body)) });
     }

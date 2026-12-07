@@ -87,7 +87,7 @@ fn index_shows_the_time_when_two_dated_entries_share_a_date() {
 #[test]
 fn validate_flags_oldest_first_timelines_and_fix_timelines_sorts_them() {
     let d = tempdir::Dir::new();
-    d.write("index.md", "---\nokf_version: '0.2'\n---\n\n# Demo\n\n* [A](a.md) - 2026-11-13: first\n* [B](b.md) - 2026-11-14: second\n");
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n\n# Demo\n\n* [A](a.md) - 2026-11-13: first\n* [B](b.md) - 2026-11-14: second\n");
     let body = "---\ntype: Server\ntitle: A\ndescription: d\n---\n\n# Changes\n\n| Date | Change |\n|---|---|\n| 2025-05-11 | old |\n| 2026-10-21 | new |\n";
     d.write("a.md", body);
     d.write("b.md", "---\ntype: Note\ntitle: B\ndescription: d\n---\n\n# B\n");
@@ -829,7 +829,7 @@ fn concept_ok() -> &'static str {
 #[test]
 fn validate_conformant_bundle_passes() {
     let d = tempdir::Dir::new();
-    d.write("index.md", "---\nokf_version: '0.2'\n---\n\n# Demo\n\n* [Alpha](alpha.md) - first.\n");
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n\n# Demo\n\n* [Alpha](alpha.md) - first.\n");
     d.write("alpha.md", concept_ok());
     d.write("log.md", "# Update Log\n\n## 2026-01-01\n* **Creation**: alpha.\n");
     let out = run_okf(&["validate", d.path.to_str().unwrap()]);
@@ -850,10 +850,17 @@ fn validate_strict_turns_a_warning_into_a_failure() {
 }
 
 #[test]
-fn validate_missing_frontmatter_is_an_error() {
+fn validate_missing_frontmatter_is_non_concept_warning_and_broken_yaml_is_error() {
     let d = tempdir::Dir::new();
-    d.write("alpha.md", "# no frontmatter\n");
-    let out = run_okf(&["validate", d.path.to_str().unwrap()]);
+    d.write("README.md", "# no frontmatter\n");
+    let path = d.path.to_str().unwrap();
+    let plain = run_okf(&["validate", path]);
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stdout));
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("§3.2 no frontmatter"));
+    assert_eq!(run_okf(&["validate", path, "--strict"]).status.code(), Some(1));
+
+    d.write("broken.md", "---\ntype: [unclosed\n---\n\n# broken\n");
+    let out = run_okf(&["validate", path]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("§11.1"));
 }
@@ -932,7 +939,7 @@ fn template_prints_one_file_byte_for_byte() {
 #[test]
 fn validate_log_order_warns_and_fixes_like_hub() {
     let d = tempdir::Dir::new();
-    d.write("index.md", "---\nokf_version: '0.2'\n---\n\n# Demo\n\n* [Alpha](alpha.md) - first.\n");
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n\n# Demo\n\n* [Alpha](alpha.md) - first.\n");
     d.write("alpha.md", concept_ok());
     d.write(
         "log.md",
@@ -1201,7 +1208,7 @@ fn hooks_stop_sanitizes_path_traversal_and_matches_malformed_transcript() {
 #[test]
 fn bundle_find_reads_bom_frontmatter() {
     let d = tempdir::Dir::new();
-    d.write("index.md", "---\nokf_version: '0.2'\n---\n\n# Demo\n");
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n\n# Demo\n");
     d.write(
         "bom.md",
         "\u{feff}---\ntype: Reference\ntitle: Bom Title\ndescription: Unique zebras description.\ntags: [bom]\n---\n\n# Heading In Body\n\nBody text.\n",
@@ -2235,4 +2242,96 @@ fn install_with_ccp_updates_and_links_what_ccp_already_has() {
     // Uninstall names the profile, and only what is linked.
     let u = text(&run(&["uninstall", "--harness", "ccp"]));
     assert!(u.contains("ccp unlink work skills/okf") && !u.contains("hooks/okf"), "{u}");
+}
+
+#[test]
+fn validate_v03_duplicate_yaml_key_is_error() {
+    let d = tempdir::Dir::new();
+    d.write(
+        "dup.md",
+        "---\ntype: Reference\ntitle: First\ntitle: Second\ndescription: d\ntags: [x]\n---\n\n# Dup\n",
+    );
+    let out = run_okf(&["validate", d.path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("duplicate key") && s.contains("YAML 1.2"), "{s}");
+}
+
+#[test]
+fn validate_v03_root_index_metadata_and_x_extensions_pass_strict() {
+    let d = tempdir::Dir::new();
+    d.write(
+        "index.md",
+        "---\nokf_version: '0.3'\ntitle: Demo Bundle\ndescription: Bundle metadata in root index.\nlicense: Apache-2.0\nx-okf-skills-upkeep:\n  enforced: true\n---\n\n# Demo\n\n* [Alpha](alpha.md)\n",
+    );
+    d.write("alpha.md", concept_ok());
+    let out = run_okf(&["validate", d.path.to_str().unwrap(), "--strict"]);
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{s}");
+    assert!(s.contains("OKF v0.3 conformance") && s.contains("✓ conformant — no issues"), "{s}");
+}
+
+#[test]
+fn validate_v03_subdir_index_and_log_frontmatter_are_errors() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n# Root\n");
+    d.write("sub/index.md", "---\nokf_version: '0.3'\n---\n# Nested\n");
+    d.write("log.md", "---\ntype: Log\n---\n# Update Log\n\n## 2026-02-30\n* impossible date\n");
+    let out = run_okf(&["validate", d.path.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errs: Vec<&str> = v["errors"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(errs.iter().any(|e| e.contains("sub/index.md") && e.contains("nested bundle root")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("log.md") && e.contains("log.md has no frontmatter")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("log.md") && e.contains("2026-02-30")), "{errs:?}");
+}
+
+#[test]
+fn validate_v03_superseded_by_verified_at_and_computation_params() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n# Demo\n");
+    d.write("replacement.md", concept_ok());
+    d.write(
+        "old.md",
+        "---\ntype: Decision\ntitle: Old\ndescription: Old.\ntags: [x]\nstatus: stable\nsuperseded_by: /missing.md\ngenerated: { by: claude/4, at: \"2026-05-10T00:00:00Z\" }\nverified: { by: human:sam, at: \"2026-05-01T00:00:00Z\" }\n---\n\n# Old\n",
+    );
+    d.write(
+        "comp.md",
+        "---\ntype: Attested Computation\ntitle: Rev\ndescription: Rev.\ntags: [x]\ngenerated: { by: human:sam, at: \"2026-05-10T00:00:00Z\" }\nruntime: bigquery\nparameters:\n  - name: start_date\n---\n\n# Computation\n",
+    );
+    let out = run_okf(&["validate", d.path.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let warns: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert!(warns.iter().any(|w| w.contains("superseded_by") && w.contains("deprecated")), "{warns:?}");
+    assert!(warns.iter().any(|w| w.contains("superseded_by") && w.contains("/missing.md")), "{warns:?}");
+    assert!(warns.iter().any(|w| w.contains("verified[0].at") && w.contains("precedes")), "{warns:?}");
+    assert!(warns.iter().any(|w| w.contains("parameters[0]") && w.contains("`type`")), "{warns:?}");
+}
+
+#[test]
+fn validate_v03_migrate_bumps_v02_to_v03() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.2'  # pinned\n---\n\n# Demo\n\n* [Alpha](alpha.md)\n");
+    d.write("alpha.md", concept_ok());
+    let path = d.path.to_str().unwrap();
+    let before = run_okf(&["validate", path, "--strict"]);
+    assert_eq!(before.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&before.stdout).contains("older than v0.3"));
+
+    let mig = run_okf(&["validate", path, "--migrate", "--strict"]);
+    assert!(mig.status.success(), "{}", String::from_utf8_lossy(&mig.stdout));
+    let idx = std::fs::read_to_string(d.path.join("index.md")).unwrap();
+    assert!(idx.contains("okf_version: \"0.3\"  # pinned"), "{idx}");
+}
+
+#[test]
+fn validate_v03_dot_paths_skipped() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\n---\n# Demo\n\n* [Alpha](alpha.md)\n");
+    d.write("alpha.md", concept_ok());
+    d.write(".hidden/notes.md", "no frontmatter here");
+    d.write(".scratch.md", "no frontmatter here either");
+    let out = run_okf(&["validate", d.path.to_str().unwrap(), "--strict"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
 }

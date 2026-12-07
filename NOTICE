@@ -1,6 +1,7 @@
-okf is MIT-licensed (LICENSE). It carries third-party material:
+okf tool is MIT-licensed (LICENSE). It carries third-party material:
 
-- skills/okf/reference/SPEC.md: the Open Knowledge Format v0.2 specification,
+- skills/okf/reference/SPEC.md: the Open Knowledge Format v0.3 specification
+  (https://github.com/open-knowledge-format/open-knowledge-format),
   Apache License 2.0 (skills/okf/reference/APACHE-2.0.txt). Embedded unchanged
   in the binary as `okf spec`.
 - skills/okf/templates/ and parts of skills/okf/guide.md:

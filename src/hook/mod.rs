@@ -579,7 +579,7 @@ pub(crate) fn parse_upkeep_config(bundle_root: &Path) -> UpkeepConfig {
     let Ok(val) = crate::yaml11::safe_load(fm) else {
         return cfg;
     };
-    let Some(upkeep) = val.get("upkeep") else {
+    let Some(upkeep) = val.get("x-okf-skills-upkeep").or_else(|| val.get("upkeep")) else {
         return cfg;
     };
     match upkeep {

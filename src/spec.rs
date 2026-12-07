@@ -1,4 +1,4 @@
-//! `okf spec`: the OKF v0.2 spec and its Apache-2.0 license, embedded byte for byte from
+//! `okf spec`: the OKF v0.3 spec and its Apache-2.0 license, embedded byte for byte from
 //! skills/okf/reference/. Routed through `out` so full `okf spec` paginates via `--part`.
 
 use anyhow::{Result, bail};

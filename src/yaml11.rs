@@ -352,7 +352,13 @@ fn spend(used: &mut usize, n: usize) -> Result<(), LoadError> {
     Ok(())
 }
 
-fn node(evs: &[Event], i: &mut usize, anchors: &mut Anchors, used: &mut usize) -> Result<Yv, LoadError> {
+fn node(
+    evs: &[Event],
+    i: &mut usize,
+    anchors: &mut Anchors,
+    used: &mut usize,
+    reject_duplicates: bool,
+) -> Result<Yv, LoadError> {
     let ev = evs.get(*i).ok_or_else(|| yaml_err("unexpected end of event stream"))?.clone();
     *i += 1;
     let start = *used;
@@ -375,7 +381,7 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut Anchors, used: &mut usize) -
         Event::SequenceStart(anchor, _) => {
             let mut items = Vec::new();
             while !matches!(evs.get(*i), Some(Event::SequenceEnd) | None) {
-                items.push(node(evs, i, anchors, used)?);
+                items.push(node(evs, i, anchors, used, reject_duplicates)?);
             }
             *i += 1;
             let v = Yv::Seq(items);
@@ -391,7 +397,7 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut Anchors, used: &mut usize) -
                 let is_merge = matches!(&evs[*i], Event::Scalar(v, ScalarStyle::Plain, _, None) if v.as_ref() == "<<");
                 if is_merge {
                     *i += 1;
-                    match node(evs, i, anchors, used)? {
+                    match node(evs, i, anchors, used, reject_duplicates)? {
                         Yv::Map(m) => merges.push(m),
                         Yv::Seq(items) => {
                             for it in items {
@@ -404,11 +410,14 @@ fn node(evs: &[Event], i: &mut usize, anchors: &mut Anchors, used: &mut usize) -
                         _ => return Err(yaml_err("expected a mapping or list of mappings for merging")),
                     }
                 } else {
-                    let k = node(evs, i, anchors, used)?;
+                    let k = node(evs, i, anchors, used, reject_duplicates)?;
                     if matches!(k, Yv::Seq(_) | Yv::Map(_)) {
                         return Err(yaml_err("found unhashable key"));
                     }
-                    let v = node(evs, i, anchors, used)?;
+                    let v = node(evs, i, anchors, used, reject_duplicates)?;
+                    if reject_duplicates && explicit.iter().any(|(ek, _)| py_key_eq(ek, &k)) {
+                        return Err(yaml_err(format!("duplicate key {:?}", k.py_str())));
+                    }
                     explicit.push((k, v));
                 }
             }
@@ -515,6 +524,15 @@ fn fold_yaml11_linebreaks(text: &str) -> String {
 
 /// yaml.safe_load(text): one document, or None (Null) for an empty stream.
 pub fn safe_load(text: &str) -> Result<Yv, LoadError> {
+    safe_load_inner(text, false)
+}
+
+/// Like `safe_load`, but rejects duplicate mapping keys (OKF v0.3 §4 / YAML 1.2).
+pub fn safe_load_strict(text: &str) -> Result<Yv, LoadError> {
+    safe_load_inner(text, true)
+}
+
+fn safe_load_inner(text: &str, reject_duplicates: bool) -> Result<Yv, LoadError> {
     let text = fold_yaml11_linebreaks(text);
     let mut events: Vec<Event> = Vec::new();
     for item in Parser::new_from_str(&text) {
@@ -539,7 +557,7 @@ pub fn safe_load(text: &str) -> Result<Yv, LoadError> {
                 }
                 i += 1;
                 if !matches!(events.get(i), Some(Event::DocumentEnd) | Some(Event::DocumentStart(_)) | Some(Event::StreamEnd) | None) {
-                    root = node(&events, &mut i, &mut anchors, &mut used)?;
+                    root = node(&events, &mut i, &mut anchors, &mut used, reject_duplicates)?;
                 }
             }
             _ => return Err(yaml_err("unexpected event at document level")),
