@@ -1,7 +1,7 @@
 ---
 type: Reference
-title: Getting started with okf
-description: What the okf CLI is, its commands, how to build and test it, and where its knowledge lives.
+title: Getting started with okf tool
+description: What the okf tool is, its commands, how to build and test it, and where its knowledge lives.
 tags: [getting-started, cli]
 status: draft
 generated: { by: claude-code/claude-opus-5-5, at: 2026-11-27T06:30:00+07:00 }
@@ -21,7 +21,7 @@ It reads only the bundle. It runs no daemon, calls no model, and writes no index
 | `okf find <words or a\|b pattern> [-n N] [--log] [--json]` (`--json`: hits only) | Ranked sections, at most 2 per file, each with its size and one matching line, then the linked decisions and architecture to check before changing them. When no concept matches, it searches `log.md` as `--log` does and prints those entries under one line that says they come from `log.md` (not with `--json`, not in `okf batch`). When a query word is in no concept, one line under the hits names it. See [ranking](/design/ranking.md). |
 | `okf find --query '<query>'` | One query string with weights and filters, in place of the words: `word^3` (counts 3 times; `word^` alone is 2.5), `+word` (a hit must hold it), `-word` (a hit must not hold it), `"a b"` (a hit must hold the phrase), `-"a b"`. A syntax error is an error that says how to write the item. Not with `--context`. See [ranking](/design/ranking.md#query-syntax). |
 | `okf find ... --all-bundles` | Search every bundle of the enclosing workspace. |
-| `okf config [--json]` | Check `okf.config.toml` (the user file and the nearest project file) and print, for the working directory, the files read, each bundle `okf find` and the prompt hook search with its reason (`own`, `child`, `also`, `always`), and every rejected entry. Exit 1 on any error. See [the decision](/decisions/2026-12-01-search-scope-config.md). |
+| `okf config [--json]` / `okf config init [--yes] [--user]` | Check `okf.config.toml` (the user file and the nearest project file) and print, for the working directory, the files read, each bundle `okf find` and the prompt hook search with its reason (`own`, `child`, `also`, `always`), and every rejected entry. Exit 1 on any error. `init` previews (and with `--yes` writes) `okf.config.toml` for a monorepo, workspace, or user config (`--user`). See [the decision](/decisions/2026-12-01-search-scope-config.md). |
 | `okf show <path>` | The whole file when it is short (up to 100 lines and 6,000 characters), under a header that says `whole file`. Else its outline: its sections and their sizes. |
 | `okf show <path#section>` | One section, with its subsections. |
 | `okf show <path> --all` | The whole file. |
@@ -33,7 +33,7 @@ It reads only the bundle. It runs no daemon, calls no model, and writes no index
 | `okf stale [--check] [--json] [--files]` | Code that changed after the knowledge that describes it, in every bundle `okf find` searches here. It reads every file of the folder that holds `.okf/` and follows `.gitignore`. A file a concept names (`covers:` or `resource:`) is compared with that concept; any other file with the newest change of the bundle. Times come from git commits when git tracks the file, else from the file. Each file is marked `added`, `changed` or `deleted`; a deleted file needs git; a submodule is one entry. `--check` exits 1 when a bundle is stale; `--files` prints the files it reads. See [the decision](/decisions/2026-12-03-okf-stale.md). |
 | `okf log tail\|grep\|add` | `log.md` without reading it whole. `add` puts a one-line entry at the top of today's date section. |
 | `okf find\|wake ... --all` | Include paths listed in `.okfignore`. |
-| `okf validate <bundle> [--strict] [--json] [--migrate] [--fix-log-order]` | OKF v0.2 conformance check, with the checks and output of `okf_validate.py`. See [validate](design/validate.md). |
+| `okf validate <bundle> [--strict] [--json] [--migrate] [--fix-log-order]` | OKF v0.3 conformance check, with the checks and output of `okf_validate.py`. See [validate](design/validate.md). |
 | `okf init <dir> [--title T] [--force]`, `okf template <name>` | Starter bundle, and one template file. Templates come from `--templates DIR` or `$OKF_TEMPLATES`. |
 | `okf install [--yes] [--check] [--harness h,...] [--no-ccp] [--no-stop] [--force]`, `okf uninstall` | Put the okf skill and hooks into the agent harnesses on this machine: Claude Code through ccp when it is installed, else as a plugin; Codex as the same plugin through `codex plugin`; opencode, omp, pi and agy as files of okf's own. `--harness` takes `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`. Prints the plan; `--yes` applies it; `--check` exits 1 when an installed file differs from this binary. It never edits a file another program owns. See [the decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md). |
 | `okf batch` (hidden) | Many queries in one process, for the evaluation. |

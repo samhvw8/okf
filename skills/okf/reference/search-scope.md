@@ -2,7 +2,7 @@
 
 Use this when the user types `/okf config` or asks to set up which bundles okf searches.
 
-`okf find` and the prompt hook search the cwd's own bundle, plus what two files named `okf.config.toml` add. okf never writes these files. You write them, after the user confirms.
+`okf find` and the prompt hook search the cwd's own bundle, plus what two files named `okf.config.toml` add. `okf config init` previews and writes `okf.config.toml` (dry-run by default; `--yes` writes; `--user` targets the user file). Never write or overwrite these files without user confirmation.
 
 ## The two files
 
@@ -38,6 +38,15 @@ Both files, with a comment on each line, are in the okf repo: `examples/okf.conf
 
 ## Steps
 
+### Monorepo or workspace folder (quick setup)
+
+1. Run `okf config` to inspect what is currently loaded.
+2. Run `okf config init` (dry-run). It detects child `.okf/` depth and monorepo markers, adds `also = [".okf"]` if the root also has `.okf/`, and prints the proposed `okf.config.toml`.
+3. Show the proposed TOML to the user. If an `okf.config.toml` already exists, show a `diff -u` against it too.
+4. After the user confirms, run `okf config init --yes` (add `--force` only when overwriting an existing file), then verify with `okf config`.
+
+### Full setup (user file and project files)
+
 1. Run `okf config`. It prints which files were read, each bundle in the search set with its reason (`own`, `child`, `also`, `always`), and every error.
 2. List the bundles on the machine, bounded. `okf find --all-bundles` searches, it does not list. Use:
 
@@ -53,6 +62,6 @@ Both files, with a comment on each line, are in the okf repo: `examples/okf.conf
    4. Where is the knowledge store, if there is one?
 
    Do not ask about `symlink_guard`, and do not write the key. Set `symlink_guard = false` only when the user says a bundle of theirs uses symlinks to files outside it on purpose (`okf show` then fails with `a symlink leads outside the bundle`). Warn first: it is machine-wide, so a cloned repo's bundle can then read any file the user can read through a symlink.
-4. Show the proposed file or files in full. If a file already exists, show a diff against it (`diff -u` of the existing file and your proposal). Never overwrite an existing file without showing the diff.
-5. Write the files only after the user confirms.
+4. For the user file, run `okf config init --user ...` (or show the proposed file in full). If a file already exists, show a diff against it (`diff -u` of the existing file and your proposal). Never overwrite an existing file without showing the diff.
+5. Write or apply (`--yes` / `--yes --force`) only after the user confirms.
 6. Run `okf config` again, in a folder each file governs, and show the result. Exit code 1 means an error is listed: fix it and run again.

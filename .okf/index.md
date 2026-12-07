@@ -1,10 +1,10 @@
 ---
-okf_version: '0.2'
+okf_version: '0.3'
 ---
 
-# okf CLI
+# okf tool
 
-* [Getting started](getting-started.md) - What the okf CLI is, its commands, how to build and test it, and what is not built yet.
+* [Getting started](getting-started.md) - What the okf tool is, its commands, how to build and test it, and what is not built yet.
 
 # Design
 

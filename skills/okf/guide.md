@@ -4,13 +4,13 @@ This guide ships inside the `okf` binary. Work from it and from `okf spec`, not 
 
 OKF represents knowledge as a directory of markdown files with YAML frontmatter. It is minimal by design: no schema registry, no runtime, no SDK. Your job is to produce, maintain, and consume OKF bundles **conformant with the spec**, not your memory of it.
 
-**Always read the canonical spec before non-trivial work:** okf spec. It is the verbatim OKF v0.2 specification and the source of truth for every rule below.
+**Always read the canonical spec before non-trivial work:** okf spec. It is the verbatim OKF v0.3 specification and the source of truth for every rule below.
 
 ## Rules
 
 ### The one hard rule
 
-A bundle is conformant (§11) iff: every non-reserved `.md` file has a parseable YAML frontmatter block, and every such block has a **non-empty `type`** field. Everything else is soft guidance. Consumers MUST tolerate missing optional fields, unknown types, and broken links — never reject a bundle over them.
+A bundle is conformant (§11) iff: every YAML frontmatter block is valid YAML 1.2 (a mapping with no duplicate keys), and `index.md` below the root and `log.md` carry no frontmatter or non-ISO `## ` date headings. A `.md` file without `type` is simply not a concept (§3.2). Consumers MUST tolerate missing optional fields, unknown types, and broken links — never reject a bundle over them.
 
 ### Conventions to apply
 
@@ -19,8 +19,8 @@ A bundle is conformant (§11) iff: every non-reserved `.md` file has a parseable
 - **Keywords and aliases:** add `keywords: [...]` and `aliases: [...]` in frontmatter with the words someone would search before knowing the answer (for example, on a no-clocks decision: `cron, timer, scheduler, delayed job`), in English and Vietnamese when the project uses both. Run `okf keywords suggest <bundle> --events <jsonl>` to propose missing keywords from replay events.
 - **Stop-hook precision:** concepts may declare `covers: [globs]` so `okf hook stop` names only matching concepts and stays silent when none match. Root `index.md` `upkeep` may be a mapping (`enforced`, `ignore: [globs]`, `owner: lead|any`). Run `okf log --none "<reason>"` when code changes need no bundle update.
 - **Body:** prefer structural markdown (headings, tables, lists, fenced code). Conventional headings: `# Schema`, `# Examples`, `# Computation`.
-- **Cross-links:** standard markdown links; prefer absolute bundle-relative form (`/services/auth-api.md`). A link asserts a relationship; its *kind* lives in the surrounding prose, not the link.
-- **Reserved files:** `index.md` (directory listing, no frontmatter, except the bundle-root index, which may carry `okf_version` and this plugin's `upkeep: enforced` opt-in flag, plus `recursive: true` (or a depth `n`: levels below the root, `true` is 6) to make the hook watch nested git repos) and `log.md` (ISO-dated history, newest first). Never use these names for concepts.
+- **Cross-links and path fields:** standard markdown links and path fields resolve relative to the file's directory, or from the bundle root when prefixed with `/` (§6). A link asserts a relationship; its *kind* lives in the surrounding prose, not the link.
+- **Reserved files:** `index.md` (directory listing; only the bundle-root `index.md` may carry frontmatter such as `okf_version`, `title`, `description`, `license`, and `x-*` extensions like `x-okf-skills-upkeep` or `upkeep`) and `log.md` (ISO-dated history, newest first, no frontmatter). Never use these names for concepts. Dot-paths (`.git/`, `.okfcache/`, `.hidden.md`) are not part of the bundle (§3.2).
 - A log is append-only, so never rewrite or drop an existing entry.
 
 ## Timelines are newest first
@@ -39,12 +39,12 @@ Not timelines: numbered procedure steps, runbook steps, and a narrative that exp
 
 The other timelines are checked too. `okf validate` warns (`timeline — ...`) when dated index entries, a dated list, a table's date column, or the timed entries under one `log.md` date are not newest first, and `--fix-timelines` sorts them (see Repairing timelines).
 
-## Trust and lifecycle (v0.2 families)
+## Trust and lifecycle (v0.3 families)
 
 All of these are optional, and all are worth filling. Read them with `okf spec --section 5`.
 
-- **Trust (§5.2):** `generated: { by, at }` — who produced the current content and when. `verified: [{ by, at }]` — who confirmed it since (a bare mapping is one entry). Write `by` in the **actor convention** (§7): `<producer>/<version>` for an agent, `human:<id>` for a person, `process:<id>` for an automated job. Use `human:` whenever a person authored or signed off — consumers key trust tiers off that prefix.
-- **Lifecycle (§5.4–5.5):** `status: draft|stable|deprecated` (absent means stable) and `stale_after`, an absolute ISO 8601 datetime (a bare date is tolerated), not a TTL.
+- **Trust (§5.2–5.3):** `generated: { by, at }` — who produced the current content and when. `verified: [{ by, at }]` — who confirmed it since (a bare mapping is one entry; both `by` and `at` are required, and only events with `at >= generated.at` count as current). Write `by` in the **actor convention** (§7): `<producer>/<version>` for an agent, `human:<id>` for a person, `team:<id>` for a group, `process:<id>` for an automated job. Use `human:` whenever a person authored or signed off — consumers key trust tiers off that prefix.
+- **Lifecycle (§5.4–5.5):** `status: draft|stable|deprecated` (absent means stable; `superseded_by: /path/to/replacement.md` with `status: deprecated`) and `stale_after`, an RFC 3339 timestamp with offset or date-only `YYYY-MM-DD`, not a TTL.
 - **Provenance (§5.1):** `sources: [{ id, resource, title, author, usage_count, last_modified }]` plus a `usage_window: { from, to }` sibling of `sources` framing every `usage_count` (an entry may carry its own to override it); a `usage_count` without a window warns. `resource` is required per entry and may be a URL, a bundle path, or a scope descriptor. Attribute a specific claim with a markdown footnote whose label is the source's `id`: `…sharded daily.[^ga4-schema]` plus a `[^ga4-schema]: …` definition. The label is the join key, it must match a `sources[].id`.
 - **Attestation (§10):** a sanctioned computation is its own concept, `type: Attested Computation`, carrying `runtime` (required), `parameters`, `executor`, `attester`, and the computation itself under `# Computation` (or a `computation:` path). Concepts that need the value link to it. Never inline a number's SQL into the concept that narrates it.
 
@@ -70,7 +70,7 @@ Pass `--templates DIR` (for example `--templates "${CLAUDE_SKILL_DIR}/templates"
 2. Pick the source(s): **code** (derive concepts from source, READMEs, docstrings, config), **docs/wiki** (distill pages into concepts, record the originals in `sources`), **manual** (decisions, playbooks, metrics).
 3. Choose a directory layout by domain (e.g. `services/`, `datasets/`, `decisions/`). One concept per file.
 4. Write each concept from okf template concept: set a descriptive `type`, fill recommended fields, record `generated` and the `sources` you actually read, cross-link related concepts.
-5. Add/refresh `index.md` per directory (and `okf_version: "0.2"` in the root index). Add a dated entry at the top of `log.md`. List dated concepts (decisions, results) newest first in their index.
+5. Add/refresh `index.md` per directory (and `okf_version: "0.3"` in the root index). Add a dated entry at the top of `log.md`. List dated concepts (decisions, results) newest first in their index.
 6. Validate (see below). Fix every error before finishing.
 
 ## Maintain
@@ -99,6 +99,7 @@ Reading with `okf`:
 - **Usage-prior ranking:** `okf show` logs accessed concepts to a bounded (`< 16 KB`) `.okfcache/usage.log` so `okf find` and hooks boost active working-set and co-accessed concepts on diffuse queries without overriding crisp lexical matches (`OKF_NO_USAGE=1` disables reading and writing it).
 - `okf show` also takes a filesystem path in another bundle (`okf show ~/other/.okf/runbooks/deploy.md#steps`); `okf find --all-bundles` searches the bundles of the enclosing workspace.
 - `okf config` prints the bundles `okf find` and the prompt hook search in this folder, and why each is there. An `okf.config.toml` in `~/.config` or in a project folder sets them. A symlink inside a bundle that leads out of it is not read, unless the user file says `symlink_guard = false`.
+- `okf config init` previews (dry-run by default; `--yes` writes) `okf.config.toml` for a monorepo, workspace, or `--user` config.
 - `okf find --query '<query>'` takes one string with weights and filters: `word^3` counts 3 times as much, `+word` must be in a hit, `-word` must not, `"a b"` must be there literally. Example: `okf find --query 'oauth^3 +pkce -jwt "token rotation"'`. Use it when plain words rank the wrong topic first; plain `okf find words` reads none of this syntax.
 - When `okf find` matches no concept it searches `log.md` too and says so. When a query word is in no concept, a line under the hits names it (`No concept contains: "x"`): try another word for it. `okf log tail` and `okf log grep <regex>` read the log without opening it.
 - `okf changed --since 8h` (or `2d`, `yesterday`, `2026-11-25T09:30`, with `--until`) lists what changed in every bundle searched here: files added, changed and removed, the sections that changed, and the `log.md` entries of that time. Use it before `git log` or `ls -t` on a bundle. For the time before its first run in a bundle it reads git, when git tracks the bundle.
@@ -113,16 +114,16 @@ Never eyeball conformance — run the deterministic checker. Run the determinist
 okf validate <bundle-dir> --strict
 ```
 
-- **ERROR** → a hard §11 conformance failure (no parseable frontmatter, a missing/empty `type`, or a file the checker cannot read as UTF-8). The bundle is non-conformant. Fix every one.
-- Only `index.md` and `log.md` are reserved: §11.1 makes *every* other `.md` in the tree a concept, convention files included. An `AGENTS.md` or `README.md` dropped next to a bundle is therefore an ERROR until it carries frontmatter with a `type` (`Document` reads well), which is the fix; a skip-list would put the checker out of conformance. Move the file above the bundle root if it is not knowledge.
-- **warn** → soft guidance (missing recommended field, non-ISO log date, a `log.md` whose dates are not newest first or repeat a date (§9), broken cross-link, a malformed v0.2 family, a footnote naming no source, an actor that misses the §7 shapes, an Attested Computation missing `runtime`, a computation path that resolves nowhere, frontmatter in a reserved file (§8, §9), a root `index.md` carrying extra keys or declaring a different `okf_version` (§12)). Never blocks; broken links in particular are explicitly tolerated by the spec (§6.1). Fix when cheap.
+- **ERROR** → a hard §11 conformance failure (invalid YAML or duplicate keys in frontmatter, a non-mapping frontmatter block, `index.md` below the root or `log.md` carrying frontmatter, a `log.md` date-like `## ` heading that is not valid `YYYY-MM-DD`, or a file the checker cannot read as UTF-8). The bundle is non-conformant. Fix every one.
+- Only `index.md` and `log.md` are reserved: non-reserved `.md` files without frontmatter or a string `type` are skipped as non-concepts with a warning (§3.2). Fine for a `README.md` or `AGENTS.md`; if a file is meant to be knowledge, add frontmatter with a `type`. Move the file above the bundle root if it is not knowledge.
+- **warn** → soft guidance (missing recommended field `title`/`description`/`tags`/`generated`, non-concept `.md`, non-ISO non-date `log.md` heading, `log.md` or timeline ordering (§9), broken cross-link or path field, a malformed v0.2/v0.3 family, a footnote naming no source, an actor that misses the §7 shapes, an Attested Computation missing `runtime` or parameter `name`/`type`, root `index.md` unknown unprefixed keys or `okf_version` mismatch (§12)). Never blocks; broken links in particular are explicitly tolerated by the spec (§6.1). Fix when cheap.
 - One warning is worth more than the others: a §7 near-miss such as `Human:dana` or `human/dana`. §5.3 keys trust tiers off the exact lowercase `human:` prefix, so the concept silently reads as machine-confirmed when a person did review it. Fix that one on sight.
 - A warning that a `log.md` is out of order means someone appended at the bottom. Repair it with `--fix-log-order` (it sorts date sections newest first and keeps every line), then validate again.
 - Resolve every `ERROR` (hard §11 failures). Under `--strict` warnings also fail the run (exit 1), so clear them too; drop `--strict` (or use `--max-warnings N`) if you only want §11 conformance gated.
 
-### v0.1 bundles
+### Older bundles (v0.1 / v0.2)
 
-v0.1 bundles validate too: a legacy `timestamp` or `# Citations` section is reported as a warning naming its v0.2 replacement (`generated.at`, `sources`), never as an error (§13.1). Under `--strict` those warnings do fail the run — that is the migration nudge, and `--migrate` is the door.
+v0.1 and v0.2 bundles validate too: legacy `timestamp` or `# Citations` and `okf_version: "0.1"` / `"0.2"` are reported as warnings naming their v0.3 replacements, never as errors (§12.1, Appendix B). Under `--strict` those warnings do fail the run — that is the migration nudge, and `--migrate` is the door.
 
 ## Migrate
 
@@ -132,7 +133,7 @@ v0.1 bundles validate too: a legacy `timestamp` or `# Citations` section is repo
 okf validate .okf --migrate --strict
 ```
 
-It is textual (comments, key order and quoting survive) and idempotent. It hoists `timestamp` to `generated: { by: process:okf-migrate, at }`, lifts a `# Citations` list into `sources`, and bumps `okf_version`.
+It is textual (comments, key order and quoting survive) and idempotent. It hoists `timestamp` to `generated: { by: process:okf-migrate, at }`, lifts a `# Citations` list into `sources`, and bumps `okf_version` to `"0.3"`.
 
 Two limits worth repeating to the user: `generated.by` cannot be recovered for pre-v0.2 content (hence the `process:` actor — the concept stays correctly `unverified` under §5.3), and per-claim `[^id]` attribution was never encoded in v0.1, so only the source list moves up.
 

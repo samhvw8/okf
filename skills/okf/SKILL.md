@@ -1,13 +1,13 @@
 ---
 name: okf
 description: >-
-  Author, maintain, validate, migrate and consume Open Knowledge Format (OKF) knowledge bundles:
-  portable markdown with YAML frontmatter. Use when capturing project knowledge (services, APIs,
-  schemas, metrics, runbooks, decisions) into an OKF bundle, when updating one after code or docs
-  change, when validating, linting or checking a bundle, or when a repository has an .okf/ bundle
-  that should inform the task. Triggers on: "document this in OKF", "update the knowledge bundle",
-  "capture this as a concept", "validate the OKF bundle", "lint the bundle", or any work in a repo
-  that has an OKF bundle.
+  Use the `okf` CLI tool to author, maintain, validate, migrate and consume Open Knowledge Format (OKF v0.3)
+  knowledge bundles: portable markdown with YAML frontmatter. Use when capturing project knowledge
+  (services, APIs, schemas, metrics, runbooks, decisions) into an OKF bundle, when updating one after
+  code or docs change, when validating, linting or checking a bundle, or when a repository has an
+  .okf/ bundle that should inform the task. Triggers on: "document this in OKF", "update the knowledge
+  bundle", "capture this as a concept", "validate the OKF bundle", "lint the bundle", or any work in
+  a repo that has an OKF bundle.
 user-invocable: true
 argument-hint: "[setup|update|config|init|stale|changed|validate|produce|maintain|consume] [path or time]"
 allowed-tools: Read Write Edit Grep Glob Bash

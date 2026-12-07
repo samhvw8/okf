@@ -2,6 +2,10 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-07
+* 16:19 **Release**: Release 0.5.0: OKF v0.3 spec and validator upgrade, okf config init for monorepos/workspaces, session-start child-bundle hint, and project renamed to okf tool
+* 12:02 **Update**: Added okf config init, session-start monorepo hint, and updated okf/project-bootstrap skills for monorepo config setup
+
 ## 2026-12-05
 * 00:11 **Release**: Release 0.4.0: bounded usage-prior and co-access ranking, CJK/Hangul bigrams and OOV fuzzy/subword fallback in okf find, PreToolUse reminder hook, session-level prompt dedupe, conversation-word silence, cross-bundle session-start, and unified HookInput / agy transcript parsing.
 

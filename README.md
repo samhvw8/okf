@@ -1,6 +1,6 @@
-# okf
+# okf tool
 
-Read, write and check an [OKF](https://github.com/scaccogatto/okf-skills) (Open Knowledge Format) bundle the cheap way: one binary for search, validation, scaffolding, agent hooks and the spec.
+A fast Rust CLI tool for [OKF](https://github.com/open-knowledge-format/open-knowledge-format) (Open Knowledge Format v0.3) knowledge bundles — not the OKF specification or template pack itself, but a standalone binary for search, validation, scaffolding, agent hooks, and embedding the spec.
 
 ```bash
 okf wake                      # the bundle map, in a fixed budget
@@ -15,8 +15,9 @@ okf log tail                  # newest log entries
 okf log add --type Fix "..."  # an entry at the top of today, stamped with the local HH:MM
 okf log --none "refactor"     # satisfy stop hook without touching log.md
 okf keywords suggest .okf --events events.jsonl
-okf validate .okf --strict    # OKF v0.2 conformance (replaces okf_validate.py), plus newest-first timelines
+okf validate .okf --strict    # OKF v0.3 conformance (replaces okf_validate.py), plus newest-first timelines
 okf validate .okf --fix-timelines   # sort log.md, dated index entries, dated lists and date tables newest first
+okf config init               # preview or write okf.config.toml for a monorepo or workspace
 okf init docs/.okf --title "Payments"
 okf spec --section 4.1        # one section of the spec
 okf guide timelines           # the operating guide for agents
@@ -156,7 +157,7 @@ The skill (`skills/okf/`, about 1 KB of `SKILL.md`) points agents at `okf guide`
 
 ## Search scope
 
-By default `okf find` and the prompt hook search the nearest `.okf/` (or, in a folder with none, every bundle up to 4 levels down). Two optional files named `okf.config.toml` change that. okf only reads them.
+By default `okf find` and the prompt hook search the nearest `.okf/` (or, in a folder with none, every bundle up to 4 levels down). Two optional files named `okf.config.toml` change that. Run `okf config init` in a monorepo or workspace to preview `okf.config.toml` (`--yes` writes it; `--user` targets the global user file).
 
 ```toml
 # ~/.config/okf.config.toml (or $XDG_CONFIG_HOME/okf.config.toml)
@@ -174,7 +175,7 @@ always = false               # do not add the user's always list here
 
 Two files to copy and edit: [`examples/okf.config.user.toml`](examples/okf.config.user.toml) and [`examples/okf.config.project.toml`](examples/okf.config.project.toml). A test checks that both are valid.
 
-A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1). With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
+A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1); `okf config init` previews and generates a config from detected child bundles or monorepo markers. With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
 
 ## Develop
 
@@ -182,4 +183,4 @@ A project file can name only paths inside its own folder, so a cloned repo canno
 
 ## License
 
-MIT (`LICENSE`). The OKF spec is Apache-2.0, and parts of the skill come from okf-skills (MIT): see `NOTICE`.
+MIT (`LICENSE`). The OKF v0.3 spec is Apache-2.0 from [open-knowledge-format/open-knowledge-format](https://github.com/open-knowledge-format/open-knowledge-format), and the templates and parts of the skill come from [scaccogatto/okf-skills](https://github.com/scaccogatto/okf-skills) (MIT): see `NOTICE`.

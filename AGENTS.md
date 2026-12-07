@@ -1,6 +1,6 @@
-# Agent guide: okf
+# Agent guide: okf tool
 
-A Rust CLI that reads an OKF bundle cheaply: `wake`, `find`, `show`, `links`, `log`.
+A Rust CLI tool for reading, writing, and validating OKF v0.3 bundles cheaply: `wake`, `find`, `show`, `links`, `log`, `config`, `validate`, `stale`, `changed`, `hook`.
 
 Start at `.okf/index.md`. Update the bundle in the same change as the code, and validate it:
 

@@ -7,8 +7,8 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 | `/okf` (no word), `/okf help` | Print this table's first column with one line each. Then run `okf wake` if the project has a bundle. |
 | `/okf setup` | Follow "Setup" below. |
 | `/okf update` | Follow "Update" below. |
-| `/okf config` | Follow [search-scope.md](search-scope.md). Start with `okf config`. |
-| `/okf init [dir]` | `okf init <dir> --title "<project name>"` (default dir: `.okf` at the repo root). Then `okf guide produce`. |
+| `/okf config` | Run `okf config` and follow [search-scope.md](search-scope.md) (or `okf config init` for a monorepo/workspace). |
+| `/okf init [dir]` | `okf init <dir> --title "<project name>"` (default dir: `.okf` at the repo root). Then `okf guide produce`. If the folder is a monorepo or workspace (child `.okf/` folders or markers like `packages/`, `apps/`, `pnpm-workspace.yaml`, Cargo `[workspace]`, `go.work`, `turbo.json`, `nx.json`) and has no `okf.config.toml`, run `okf config init` to preview, confirm with the user, and apply with `okf config init --yes`. |
 | `/okf stale` | Follow "Stale" below. |
 | `/okf changed [time]` | `okf changed --since <time>` (default `24h`; `8h`, `2d`, `yesterday`, a date). Report the overview line and what matters to the task. |
 | `/okf validate [bundle]` | `okf validate <bundle> --strict`. Fix every error and warning, then run it again. |
@@ -29,6 +29,7 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 5. Codex: tell the user to open `/hooks` in Codex once and trust the okf hooks.
 6. Tell the user to set `export OKF_CACHE_DIR=~/.cache/okf` in their shell profile, so the index cache, change journal, and `usage.log` stay out of their bundles (`OKF_NO_USAGE=1` disables usage-prior ranking). Do not edit the shell profile unless they ask.
 7. If the project has no `.okf/` folder, offer `okf init .okf --title "<project name>"`.
+8. If the current folder is a monorepo or workspace (has child `.okf/` folders or monorepo markers like `packages/`, `apps/`, `pnpm-workspace.yaml`, Cargo `[workspace]`, `go.work`, `turbo.json`, `nx.json`) and has no `okf.config.toml`, run `okf config init` to preview a project config, show it to the user, and run `okf config init --yes` if they confirm. Verify with `okf config`.
 
 `okf install --harness <names>` limits the run: `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`. `okf uninstall --yes` removes what `okf install` put in place.
 

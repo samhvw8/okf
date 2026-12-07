@@ -10,7 +10,7 @@ generated: { by: claude-code/claude-fable-5-2, at: 2026-12-02T00:10:00+07:00 }
 
 # Decision
 
-`okf find` (without `--bundle`, `--workspace` or `--all-bundles`) and `okf hook prompt` take their search set from two files named `okf.config.toml`. okf only reads them. One function, `config::resolve` in `src/config.rs`, builds the set for both. `okf config` prints it.
+`okf find` (without `--bundle`, `--workspace` or `--all-bundles`) and `okf hook prompt` take their search set from two files named `okf.config.toml`. One function, `config::resolve` in `src/config.rs`, builds the set for both. `okf config` prints it. Amended 2026-12-07: `okf config init` previews and (with `--yes`) writes `okf.config.toml` from detected child bundles or monorepo markers; `okf hook session-start` prints a one-line hint when a folder has an own bundle, unscoped child `.okf/` bundles, and no valid project `okf.config.toml`.
 
 1. **User file**: `$XDG_CONFIG_HOME/okf.config.toml` (an absolute `XDG_CONFIG_HOME`), else `~/.config/okf.config.toml`.
 
@@ -118,7 +118,8 @@ Not measured: how often the anchored rule injects the right concept of a shared 
 - The golden file for the no-config path. A ranking change that alters its lines must regenerate it on purpose.
 - `okf show` takes an absolute or `~/` path into a bundle root that has no `.okf` in its path, so hook pointers into such a bundle can be read. It also tries the typed path as a file before it reads a trailing `:N` or `:N-M` as a line range, so a file name with a colon opens.
 - The "Configure search scope" procedure in `skills/okf/reference/search-scope.md`.
+- `config::init` (`okf config init`) and `unscoped_child_bundles` (used by `config::init` and `okf hook session-start` for the monorepo hint, added 2026-12-07).
 
 # Runs
 
-Nothing new runs. okf reads up to one user file and the project files on the way up, on each `okf find` and each prompt. No command writes a config file.
+Nothing new runs. okf reads up to one user file and the project files on the way up, on each `okf find` and each prompt; `okf hook session-start` runs a bounded child scan when an own bundle has no project `okf.config.toml` and `children == 0`. Only `okf config init --yes` writes a config file (dry-run by default; refuses to overwrite without `--force`).
