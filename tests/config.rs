@@ -1060,10 +1060,15 @@ fn session_start_names_the_configured_scope_with_or_without_an_own_bundle() {
     w.user("always = [\"~/work/app\"]\nchildren = 1\n");
     let s = session_start(&w, &app, "claude");
     assert!(s.contains("  - child `~/work/app/svc/.okf` [svc]\n") && !s.contains("always `~/work/app"), "{s}");
-    // A set that is the own bundle alone, or no set at all, prints what no config prints.
+    // A set that is the own bundle alone, or no set at all, prints what no config prints,
+    // except a valid project file suppresses the unscoped-children hint.
+    assert!(before[3].contains("okf config init"), "no project config at app should hint: {}", before[3]);
     w.user("always = [\"~/kb\"]\n");
     write(&app.join("okf.config.toml"), "always = false\n");
-    assert_eq!(session_start(&w, &app, "claude"), before[3]);
+    let strip_hint = |t: &str| t.lines().filter(|l| !l.contains("okf config init")).collect::<Vec<_>>().join("\n");
+    let own_only = session_start(&w, &app, "claude");
+    assert!(!own_only.contains("okf config init"), "valid project config suppresses hint: {own_only}");
+    assert_eq!(strip_hint(&own_only), strip_hint(&before[3]));
     fs::remove_file(app.join("okf.config.toml")).unwrap();
     w.user("children = 0\n");
     let now: Vec<String> = cwds.iter().map(|c| session_start(&w, c, "claude")).collect();
@@ -1094,4 +1099,153 @@ fn prompt_hook_answers_from_always_bundles_in_a_folder_with_no_bundle() {
         let o = w.run(cwd, &["show", "~/kb/apis/stripe.md#notes"], None);
         assert!(o.status.success() && out(&o).contains("Stripe webhook retries"), "{}{}", out(&o), err(&o));
     }
+}
+
+#[test]
+fn config_init_detects_monorepo_children_and_adds_root_also() {
+    let w = World::new("init-mono");
+    let app = w.at("work/app");
+    let cfg = app.join("okf.config.toml");
+
+    // Dry-run prints proposal and writes nothing.
+    let dry = w.run(&app, &["config", "init"], None);
+    assert!(dry.status.success(), "{}", err(&dry));
+    let dry_out = out(&dry);
+    assert!(dry_out.contains("Would write"), "{dry_out}");
+    assert!(dry_out.contains("children = 3"), "{dry_out}");
+    assert!(dry_out.contains("also = [\".okf\"]"), "{dry_out}");
+    assert!(!cfg.exists(), "dry-run must not write okf.config.toml");
+
+    // --yes writes and validates via okf config.
+    let apply = w.run(&app, &["config", "init", "--yes"], None);
+    assert!(apply.status.success(), "{}{}", out(&apply), err(&apply));
+    assert!(cfg.is_file());
+    let written = fs::read_to_string(&cfg).unwrap();
+    assert!(written.contains("children = 3") && written.contains("also = [\".okf\"]"), "{written}");
+
+    // Root okf config includes own + all 3 child bundles.
+    let root_set = w.set(&app);
+    assert_eq!(
+        root_set,
+        vec![
+            "own work/app/.okf",
+            "child work/app/libs/deep/x/.okf",
+            "child work/app/libs/shared/.okf",
+            "child work/app/svc/.okf",
+        ]
+    );
+
+    // Child package okf config keeps root .okf via `also = [".okf"]`.
+    let svc_set = w.set(&w.at("work/app/svc"));
+    assert_eq!(svc_set, vec!["own work/app/svc/.okf", "also work/app/.okf"]);
+
+    // Second --yes refuses without --force.
+    let second = w.run(&app, &["config", "init", "--yes"], None);
+    assert!(!second.status.success());
+    assert!(err(&second).contains("--force"), "{}", err(&second));
+
+    // --yes --force with explicit flags overwrites.
+    let forced = w.run(&app, &["config", "init", "--yes", "--force", "--children", "1", "--no-always"], None);
+    assert!(forced.status.success(), "{}{}", out(&forced), err(&forced));
+    let updated = fs::read_to_string(&cfg).unwrap();
+    assert!(
+        updated.contains("children = 1") && updated.contains("also = [\".okf\"]") && updated.contains("always = false"),
+        "{updated}"
+    );
+}
+
+#[test]
+fn config_init_workspace_without_root_okf_omits_also() {
+    let w = World::new("init-ws");
+    let work = w.at("work");
+    let dry = w.run(&work, &["config", "init"], None);
+    assert!(dry.status.success(), "{}", err(&dry));
+    let dry_out = out(&dry);
+    assert!(dry_out.contains("children = 4"), "{dry_out}");
+    assert!(!dry_out.contains("also ="), "{dry_out}");
+
+    let apply = w.run(&work, &["config", "init", "--yes"], None);
+    assert!(apply.status.success(), "{}{}", out(&apply), err(&apply));
+    let set = w.set(&work);
+    assert_eq!(
+        set,
+        vec![
+            "child work/app/.okf",
+            "child work/app/libs/deep/x/.okf",
+            "child work/app/libs/shared/.okf",
+            "child work/app/svc/.okf",
+        ]
+    );
+}
+
+#[test]
+fn config_init_monorepo_markers_and_plain_dir() {
+    let w = World::new("init-markers");
+    let mono = w.at("mono");
+    write(&mono.join("pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+    let o = w.run(&mono, &["config", "init"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("children = 2") && out(&o).contains("pnpm-workspace.yaml"), "{}", out(&o));
+
+    let plain = w.at("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let o = w.run(&plain, &["config", "init"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("children = 1"), "{}", out(&o));
+}
+
+#[test]
+fn config_init_rejects_invalid_children_and_escaping_also() {
+    let w = World::new("init-bad");
+    let app = w.at("work/app");
+    let bad_depth = w.run(&app, &["config", "init", "--children", "5", "--yes"], None);
+    assert!(!bad_depth.status.success());
+    assert!(err(&bad_depth).contains("0 to 4"), "{}", err(&bad_depth));
+    assert!(!app.join("okf.config.toml").exists());
+
+    let bad_also = w.run(&app, &["config", "init", "--also", "../../outside/secret", "--yes"], None);
+    assert!(!bad_also.status.success());
+    assert!(err(&bad_also).contains("outside"), "{}", err(&bad_also));
+    assert!(!app.join("okf.config.toml").exists());
+}
+
+#[test]
+fn config_init_user_writes_user_file_and_guards_collision() {
+    let w = World::new("init-user");
+    let user_cfg = w.home.join(".config/okf.config.toml");
+    let o = w.run(&w.home, &["config", "init", "--user", "--always", "~/kb", "--children", "0", "--yes"], None);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+    assert!(user_cfg.is_file());
+    let text = fs::read_to_string(&user_cfg).unwrap();
+    assert!(text.contains("always = [\"~/kb\"]") && text.contains("children = 0"), "{text}");
+
+    // Running project init inside ~/.config must refuse to overwrite the user file.
+    let dot_cfg = w.home.join(".config");
+    let collide = w.run(&dot_cfg, &["config", "init"], None);
+    assert!(!collide.status.success());
+    assert!(err(&collide).contains("--user"), "{}", err(&collide));
+}
+
+#[test]
+fn session_start_hints_unscoped_child_bundles_until_configured() {
+    let w = World::new("start-hint");
+    let app = w.at("work/app");
+    let before = session_start(&w, &app, "claude");
+    assert!(
+        before.contains("found 3 child `.okf/` bundles below this folder (depth up to 3)") && before.contains("okf config init"),
+        "{before}"
+    );
+
+    let apply = w.run(&app, &["config", "init", "--yes"], None);
+    assert!(apply.status.success(), "{}{}", out(&apply), err(&apply));
+    let after = session_start(&w, &app, "claude");
+    assert!(!after.contains("okf config init"), "hint must vanish once configured:\n{after}");
+    assert!(after.contains("child `~/work/app/svc/.okf` [svc]"), "{after}");
+
+    // Single-bundle repo with no child bundles never emits the hint.
+    let solo = w.at("solo");
+    write(&solo.join(".okf/index.md"), "---\nokf_version: '0.2'\n---\n# Solo\n");
+    fs::create_dir_all(solo.join(".git")).unwrap();
+    let solo_start = session_start(&w, &solo, "claude");
+    assert!(!solo_start.contains("okf config init"), "{solo_start}");
 }

@@ -209,7 +209,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: hook::HookCmd,
     },
-    /// The OKF v0.2 spec, embedded from SPEC.md. --section prints one part, --license the Apache-2.0 text.
+    /// The OKF v0.3 spec, embedded from SPEC.md. --section prints one part, --license the Apache-2.0 text.
     Spec {
         /// A section by number or heading, such as 4.1 or Frontmatter.
         #[arg(long)]
@@ -222,15 +222,17 @@ enum Cmd {
     Guide {
         topic: Option<String>,
     },
-    /// Check okf.config.toml (user and project file) and print the bundles find and the prompt hook search here.
+    /// Check okf.config.toml (user and project file), or initialize one with `init`.
     Config {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        cmd: Option<config::ConfigCmd>,
     },
     /// Evaluation: read {"bundle","query","limit"} JSON lines, write ranked files as JSON lines.
     #[command(hide = true)]
     Batch,
-    /// Check a bundle against OKF v0.2 conformance (the same checks and output as okf_validate.py).
+    /// Check a bundle against OKF v0.3 conformance (the same checks and output as okf_validate.py).
     Validate {
         /// The bundle folder (the .okf/ folder).
         #[arg(value_name = "BUNDLE")]
@@ -241,7 +243,7 @@ enum Cmd {
         /// Fail when warnings exceed N.
         #[arg(long, value_name = "N", allow_hyphen_values = true)]
         max_warnings: Option<i64>,
-        /// Rewrite v0.1 constructs to v0.2 in place, then validate.
+        /// Rewrite v0.1/v0.2 constructs to v0.3 in place, then validate.
         #[arg(long)]
         migrate: bool,
         /// Reorder log.md date sections newest first and merge repeated dates, then validate.
@@ -255,7 +257,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold a starter OKF v0.2 bundle from the templates folder.
+    /// Scaffold a starter OKF v0.3 bundle from the templates folder.
     Init {
         /// The directory to create the bundle in.
         target: PathBuf,
@@ -793,7 +795,7 @@ fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str) -> String {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let part = cli.part.unwrap_or(1).max(1);
-    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Changed { json: true, .. } | Cmd::Stale { json: true, .. } | Cmd::Stale { files: true, .. } | Cmd::Gate { json: true, .. } | Cmd::Config { json: true })
+    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Changed { json: true, .. } | Cmd::Stale { json: true, .. } | Cmd::Stale { files: true, .. } | Cmd::Gate { json: true, .. } | Cmd::Config { json: true, cmd: None })
         || (matches!(cli.cmd, Cmd::Spec { .. }) && cli.part.is_none());
     let mut buf: Vec<u8> = Vec::new();
     let r = run(cli, &mut buf);
@@ -1070,11 +1072,18 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         Cmd::Spec { section, license } => return spec::run(section.as_deref(), license, out),
         Cmd::Guide { topic } => return guide::run(topic.as_deref(), out),
-        Cmd::Config { json } => {
+        Cmd::Config { json, cmd } => {
             if cli.bundle.is_some() {
                 bail!("okf config takes no --bundle: it reports what okf find and the prompt hook search from the working directory");
             }
-            let scope = config::resolve(&std::env::current_dir()?);
+            let cwd = std::env::current_dir()?;
+            if let Some(sub) = cmd {
+                if json {
+                    bail!("--json is only for `okf config`, not `okf config init`");
+                }
+                return config::init(&sub, &cwd, out);
+            }
+            let scope = config::resolve(&cwd);
             let errors = config::report(&scope, json, out)?;
             if errors > 0 {
                 bail!("{}: {errors} error{} (listed above)", config::FILE_NAME, if errors == 1 { "" } else { "s" });

@@ -62,9 +62,10 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         d = up;
     }
 
+    let scope = crate::config::resolve(Path::new(&cwd));
     // The other bundles okf.config.toml puts in this folder's search scope. Empty with no
     // config, a broken nearest project file, or an own-only set: the output is then unchanged.
-    let extra = extra_bundles(&cwd, bundle.as_deref());
+    let extra = extra_bundles(&scope, bundle.as_deref());
 
     let mut out = Vec::new();
     if let Some(bundle) = bundle {
@@ -83,6 +84,25 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
         if !extra.is_empty() {
             out.extend_from_slice(b"- okf.config.toml adds these bundles to this folder's search scope; `okf find` and the prompt hook search them too, and `okf config` prints the scope:\n");
             out.extend_from_slice(scope_lines(&extra).as_bytes());
+        }
+        if !scope.has_valid_project_file() && scope.children == 0 {
+            if let Some(project_dir) = Path::new(&bundle).parent() {
+                let unscoped: Vec<_> = crate::config::unscoped_child_bundles(project_dir, Path::new(&bundle))
+                    .into_iter()
+                    .filter(|(b, _)| !scope.members.iter().any(|m| m.root == *b))
+                    .collect();
+                if !unscoped.is_empty() {
+                    let count = unscoped.len();
+                    let max_depth = unscoped.iter().map(|(_, d)| *d).max().unwrap_or(1);
+                    let plural = if count == 1 { "" } else { "s" };
+                    out.extend_from_slice(
+                        format!(
+                            "- Note: found {count} child `.okf/` bundle{plural} below this folder (depth up to {max_depth}) not included here; run `okf config init` to set up `okf.config.toml`.\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
         }
         let index = format!("{bundle}/index.md");
         // An index.md that is a symlink out of the bundle is not printed: it is not the bundle's text.
@@ -128,14 +148,13 @@ pub fn run(input: &str, no_step_aside: bool, format: HookFormat) -> Result<Vec<u
 
 /// The bundles of `config::resolve` other than the one session-start found itself, as
 /// (reason, canonical root). Only a config in effect adds any: `members` is empty without one.
-fn extra_bundles(cwd: &str, own: Option<&str>) -> Vec<(&'static str, PathBuf)> {
-    let scope = crate::config::resolve(Path::new(cwd));
+fn extra_bundles(scope: &crate::config::Scope, own: Option<&str>) -> Vec<(&'static str, PathBuf)> {
     let own = own.map(|o| Path::new(o).canonicalize().unwrap_or_else(|_| PathBuf::from(o)));
     scope
         .members
-        .into_iter()
+        .iter()
         .filter(|m| m.reason != crate::config::Reason::Own && Some(&m.root) != own.as_ref())
-        .map(|m| (m.reason.as_str(), m.root))
+        .map(|m| (m.reason.as_str(), m.root.clone()))
         .collect()
 }
 

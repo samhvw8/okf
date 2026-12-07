@@ -149,6 +149,11 @@ impl Scope {
         self.members.iter().find(|m| m.reason == Reason::Own).map(|m| m.root.as_path())
     }
 
+    /// True when a valid project `okf.config.toml` governs this folder.
+    pub fn has_valid_project_file(&self) -> bool {
+        self.files.iter().any(|f| f.kind == "project" && f.error.is_none())
+    }
+
     /// What the built-in rule searches when no config is in effect, for `okf config`.
     pub fn legacy_members(&self) -> Vec<Member> {
         match &self.own {
@@ -653,4 +658,310 @@ pub fn report(scope: &Scope, json: bool, out: &mut Vec<u8>) -> std::io::Result<u
         }
     }
     Ok(errors.len())
+}
+
+#[derive(clap::Subcommand)]
+pub enum ConfigCmd {
+    /// Preview or write okf.config.toml for a monorepo, workspace, or user config.
+    Init {
+        /// Project or workspace folder (default: current directory).
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Write okf.config.toml. Without it, okf prints what it would write and changes nothing.
+        #[arg(long)]
+        yes: bool,
+        /// Overwrite an existing okf.config.toml (requires --yes).
+        #[arg(long)]
+        force: bool,
+        /// Target the user config file (~/.config/okf.config.toml or $XDG_CONFIG_HOME/okf.config.toml).
+        #[arg(long, conflicts_with_all = ["dir", "also", "no_always"])]
+        user: bool,
+        /// Child bundle search depth (0 to 4). Default: detected from child bundles or monorepo layout.
+        #[arg(long)]
+        children: Option<usize>,
+        /// Extra relative bundle paths inside the project folder (repeat, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        also: Vec<String>,
+        /// Set `always = false` in the project file so the user's global `always` list is skipped here.
+        #[arg(long)]
+        no_always: bool,
+        /// Global `always` bundle paths (repeat, or comma-separated; requires --user).
+        #[arg(long, value_delimiter = ',', requires = "user")]
+        always: Vec<String>,
+    },
+}
+
+/// Child `.okf/` bundles inside `project_dir` (up to `MAX_CHILDREN` levels below it),
+/// excluding `own_bundle` and any symlink that resolves outside `project_dir`.
+/// Returns sorted `(canonical_bundle_root, depth)` pairs.
+pub fn unscoped_child_bundles(project_dir: &Path, own_bundle: &Path) -> Vec<(PathBuf, usize)> {
+    let canon_proj = canon(project_dir);
+    let canon_own = canon(own_bundle);
+    let mut out = Vec::new();
+    for b in bundle::discover_below(&canon_proj, MAX_CHILDREN as usize) {
+        if b == canon_own || !b.starts_with(&canon_proj) {
+            continue;
+        }
+        let bundle_parent = b.parent().unwrap_or(&b);
+        let depth = bundle_parent
+            .strip_prefix(&canon_proj)
+            .map(|rel| rel.components().count())
+            .unwrap_or(1)
+            .clamp(1, MAX_CHILDREN as usize);
+        out.push((b, depth));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn detect_monorepo_marker(dir: &Path) -> Option<&'static str> {
+    for file in ["pnpm-workspace.yaml", "turbo.json", "nx.json", "lerna.json", "go.work", "rush.json"] {
+        if dir.join(file).is_file() {
+            return Some(file);
+        }
+    }
+    if let Some(cargo) = read_head(&dir.join("Cargo.toml"), 65_536) {
+        if cargo.lines().any(|l| {
+            let t = l.trim();
+            t == "[workspace]" || t.starts_with("[workspace.")
+        }) {
+            return Some("Cargo.toml [workspace]");
+        }
+    }
+    if let Some(pkg) = read_head(&dir.join("package.json"), 65_536) {
+        if pkg.contains("\"workspaces\"") {
+            return Some("package.json workspaces");
+        }
+    }
+    for sub in ["packages", "apps", "services", "crates", "modules"] {
+        if dir.join(sub).is_dir() {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| toml_quote(s)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn dedup_preserve(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// Preview or write `okf.config.toml` (`okf config init`).
+pub fn init(cmd: &ConfigCmd, cwd: &Path, out: &mut Vec<u8>) -> anyhow::Result<()> {
+    use std::io::Write;
+    let ConfigCmd::Init { dir, yes, force, user, children, also, no_always, always } = cmd;
+    if let Some(n) = children {
+        if *n > MAX_CHILDREN as usize {
+            anyhow::bail!("children must be an integer from 0 to {MAX_CHILDREN}, got {n}");
+        }
+    }
+
+    let (target, toml, summary_lines, outside_home, verify_dir) = if *user {
+        let target = user_file_path()
+            .ok_or_else(|| anyhow::anyhow!("HOME is not set, so the user config path cannot be resolved"))?;
+        let home = home_dir();
+        let always = dedup_preserve(always);
+        for e in &always {
+            if let Err(why) = user_entry(e, home.as_deref()) {
+                anyhow::bail!("invalid --always entry {e:?}: {why}");
+            }
+        }
+        let depth = children.unwrap_or(0);
+        let mut toml = String::from(
+            "# User search scope for okf (`okf find` and `okf hook prompt`).\n# Check with: okf config\n",
+        );
+        if always.is_empty() {
+            toml.push_str("# always = [\"~/notes/knowledge\", \"~/infra/.okf\"]\n");
+        } else {
+            toml.push_str(&format!("always = {}\n", toml_string_array(&always)));
+        }
+        toml.push_str(&format!("children = {depth}\n"));
+        let mut summary = vec![format!("  target   user config ({})", target.display())];
+        summary.push(format!("  children {depth}"));
+        if !always.is_empty() {
+            summary.push(format!("  always   {}", always.join(", ")));
+        }
+        (target, toml, summary, false, cwd.to_path_buf())
+    } else {
+        let raw_dir = match dir {
+            Some(d) if d.is_absolute() => d.clone(),
+            Some(d) => cwd.join(d),
+            None => cwd.to_path_buf(),
+        };
+        if !raw_dir.is_dir() {
+            anyhow::bail!("{} is not a folder", raw_dir.display());
+        }
+        let target_dir = canon(&raw_dir);
+        let target = target_dir.join(FILE_NAME);
+        if let Some(up) = user_file_path() {
+            let same_existing = up.canonicalize().ok().is_some_and(|c| c == target);
+            let same_parent = up.parent().map(canon) == Some(target_dir.clone())
+                && up.file_name() == Some(std::ffi::OsStr::new(FILE_NAME));
+            if same_existing || same_parent {
+                anyhow::bail!(
+                    "{} is the user config path; pass --user to initialize the user config file",
+                    target.display()
+                );
+            }
+        }
+
+        let outside_home = home_dir().is_none_or(|h| !target_dir.starts_with(&h));
+        let has_root_okf = target_dir.join(".okf").is_dir();
+        let children_found = unscoped_child_bundles(&target_dir, &target_dir.join(".okf"));
+        let (depth, depth_reason) = if let Some(n) = children {
+            (*n, "from --children".to_string())
+        } else if let Some(max_d) = children_found.iter().map(|(_, d)| *d).max() {
+            (max_d, format!("from {} child .okf/ bundle{}", children_found.len(), if children_found.len() == 1 { "" } else { "s" }))
+        } else if let Some(marker) = detect_monorepo_marker(&target_dir) {
+            (2usize, format!("from monorepo marker ({marker})"))
+        } else {
+            (1usize, "default for a workspace folder".to_string())
+        };
+
+        let mut also_list = dedup_preserve(also);
+        if has_root_okf && depth > 0 && !also_list.iter().any(|e| e == ".okf") {
+            also_list.insert(0, ".okf".to_string());
+        }
+        for e in &also_list {
+            if let Err(why) = project_entry(e, &target_dir) {
+                anyhow::bail!("invalid --also entry {e:?}: {why}");
+            }
+        }
+
+        let mut toml = String::from(
+            "# okf search scope for this folder (`okf find` and `okf hook prompt`).\n# Check with: okf config\n",
+        );
+        toml.push_str(&format!("children = {depth}\n"));
+        if !also_list.is_empty() {
+            toml.push_str(&format!("also = {}\n", toml_string_array(&also_list)));
+        }
+        if *no_always {
+            toml.push_str("always = false\n");
+        }
+
+        let mut summary = vec![
+            format!("  root .okf/ {}", if has_root_okf { "present" } else { "none" }),
+            format!("  children   {depth} ({depth_reason})"),
+        ];
+        for (b, d) in &children_found {
+            let rel = b.strip_prefix(&target_dir).unwrap_or(b);
+            summary.push(format!("    - {} (depth {d})", rel.display()));
+        }
+        if !also_list.is_empty() {
+            summary.push(format!("  also       {}", also_list.join(", ")));
+        }
+        if *no_always {
+            summary.push("  always     false".to_string());
+        }
+        (target, toml, summary, outside_home, target_dir)
+    };
+
+    let exists = std::fs::symlink_metadata(&target).is_ok();
+    if !yes {
+        if exists {
+            writeln!(out, "{} already exists (pass --yes --force to overwrite):", target.display())?;
+        } else {
+            writeln!(out, "Would write {}:", target.display())?;
+        }
+        if outside_home {
+            writeln!(
+                out,
+                "Warning: {} is outside $HOME, so okf will not read this project file automatically.",
+                target.parent().unwrap_or(&target).display()
+            )?;
+        }
+        for line in &summary_lines {
+            writeln!(out, "{line}")?;
+        }
+        writeln!(out)?;
+        write!(out, "{toml}")?;
+        writeln!(out)?;
+        if exists {
+            writeln!(out, "Run again with --yes --force to overwrite this file.")?;
+        } else {
+            writeln!(out, "Run again with --yes to write this file.")?;
+        }
+        return Ok(());
+    }
+
+    if exists && !force {
+        anyhow::bail!(
+            "{} already exists; pass --force to overwrite (or edit it directly)",
+            target.display()
+        );
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, &toml)?;
+
+    let scope = resolve(&verify_dir);
+    let target_canon = canon(&target);
+    if let Some(f) = scope.files.iter().find(|f| canon(&f.path) == target_canon && f.error.is_some()) {
+        if let Some(err) = &f.error {
+            anyhow::bail!("{}: {err}", target.display());
+        }
+    }
+    if let Some(r) = scope.rejected.iter().find(|r| canon(&r.file) == target_canon) {
+        anyhow::bail!("{}: {} entry {:?}: {}", target.display(), r.key, r.entry, r.why);
+    }
+
+    writeln!(out, "Wrote {}", target.display())?;
+    if outside_home {
+        writeln!(
+            out,
+            "Warning: {} is outside $HOME, so okf will not read this project file automatically.",
+            target.parent().unwrap_or(&target).display()
+        )?;
+    }
+    let count = if scope.configured { scope.members.len() } else { scope.legacy_members().len() };
+    writeln!(
+        out,
+        "Verified with okf config ({count} bundle{} in scope). Run `okf config` to inspect.",
+        if count == 1 { "" } else { "s" }
+    )?;
+    Ok(())
 }
