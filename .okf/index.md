@@ -23,6 +23,7 @@ okf_version: '0.3'
 
 # Decisions
 
+* [Expose okf as a public Rust library crate](decisions/2026-12-12-public-rust-library.md) - 2026-12-12: `src/lib.rs` exports `bundle`, `cache`, `search` (`FileHit`, `rrf_fuse`), `validate`, and `yaml11` with CLI deps (`clap`, `mimalloc`, `ignore`) behind `default = ["cli"]`.
 * [okf stale compares every file of the project folder with the knowledge that describes it](decisions/2026-12-03-okf-stale.md) - 2026-12-03: `okf stale` lists code that changed after its concept, or after the bundle when no concept names it; every file of the folder, `.gitignore` followed, times from git.
 * [Hooks and adapters live in this repo; okf install puts them in place](decisions/2026-12-02-hooks-in-repo-okf-install.md) - 2026-12-02: hook items, one plugin for Claude Code and Codex, and the opencode, omp, pi and agy adapters call `okf hook` directly; `okf install` uses ccp or each harness's own route.
 * [okf changed reads okf's own change journal](decisions/2026-12-02-change-journal.md) - 2026-12-02: `okf changed --since <time>` lists added, changed and removed files and sections from a journal okf keeps in the cache folder; no git needed, and git fills the time before the journal when it tracks the bundle.

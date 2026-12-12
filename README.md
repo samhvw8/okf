@@ -177,6 +177,26 @@ Two files to copy and edit: [`examples/okf.config.user.toml`](examples/okf.confi
 
 A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1); `okf config init` previews and generates a config from detected child bundles or monorepo markers. With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
 
+## Using as a Rust library
+
+Add `okf` without the CLI binary (`clap`, `mimalloc`, `ignore`) using `default-features = false`:
+
+```toml
+[dependencies]
+okf = { git = "https://github.com/samhvw8/okf", default-features = false }
+```
+
+```rust
+use std::path::Path;
+use okf::{LoadOpts, LoadedCache};
+use okf::search::rrf_fuse;
+
+let cache = LoadedCache::open_or_build(Path::new(".okf"), LoadOpts { ignore: true, count_ignored: false }, false)?;
+let (hits, _approx) = cache.search_files_fuzzy("positive feedback trap", 10);
+```
+
+See [`.okf/decisions/2026-12-12-public-rust-library.md`](.okf/decisions/2026-12-12-public-rust-library.md).
+
 ## Develop
 
 `cargo build --release`, `cargo test --release`. Design, results and decisions are in `.okf/`. The benchmarks and the judges that hold `okf validate` and the hooks to the tools they replaced live in a separate private repo, because their data holds private agent transcripts.

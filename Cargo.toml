@@ -2,12 +2,16 @@
 name = "okf"
 version = "0.5.0"
 edition = "2024"
-description = "The okf CLI tool for OKF v0.3 bundles: budgeted wake map, ranked section search, one-section reads, v0.3 conformance validation, monorepo config, and agent hooks"
+description = "The okf library and CLI tool for OKF v0.3 bundles: budgeted wake map, ranked section/file BM25 search, .okfcache, v0.3 conformance validation, monorepo config, and agent hooks"
 license = "MIT"
+repository = "https://github.com/samhvw8/okf"
+readme = "README.md"
+keywords = ["okf", "bm25", "search", "knowledge", "markdown"]
+categories = ["text-processing", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 regex = "1"
 rust-stemmers = "1"
 serde_json = "1"
@@ -18,18 +22,25 @@ aho-corasick = "1"
 rustc-hash = "2"
 memmap2 = "0.9"
 smallvec = "1"
-mimalloc = "0.1"
+mimalloc = { version = "0.1", optional = true }
 saphyr-parser = "0.4"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-ignore = "0.4.35"
+ignore = { version = "0.4.35", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # For the statx call in stale.rs: std gives no file creation time on a musl build.
 libc = "0.2"
 
 [features]
+default = ["cli"]
+cli = ["dep:clap", "dep:mimalloc", "dep:ignore"]
 # Leaves out the checks the Python validator does not have (timelines), for the parity judge.
 python-parity = []
+
+[[bin]]
+name = "okf"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [profile.release]
 lto = "fat"

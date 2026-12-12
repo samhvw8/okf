@@ -222,7 +222,7 @@ fn strip_code(body: &str) -> String {
     strip_code_spans(&kept.join("\n"))
 }
 
-pub(crate) fn split_frontmatter(text: &str) -> (Option<String>, String) {
+pub fn split_frontmatter(text: &str) -> (Option<String>, String) {
     if !text.starts_with("---") {
         return (None, text.to_string());
     }

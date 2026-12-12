@@ -3,28 +3,19 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod bundle;
-mod cache;
-mod changes;
-mod config;
+use okf::{bundle, cache, changes, config, graph, pyc, search, timeline, usage, validate, yaml11};
+
 mod gate;
-mod graph;
-mod index;
-mod keywords;
-mod log;
-mod search;
-mod wake;
-mod init;
-mod install;
-mod pyc;
-mod validate;
-mod timeline;
-mod yaml11;
 mod guide;
 mod hook;
+mod index;
+mod init;
+mod install;
+mod keywords;
+mod log;
 mod spec;
 mod stale;
-mod usage;
+mod wake;
 
 use anyhow::{Result, bail};
 use bundle::{Bundle, LoadOpts, discover, load, load_with};

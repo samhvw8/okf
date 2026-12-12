@@ -52,22 +52,8 @@ pub fn record_none(bundle_root: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn entries(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut date = String::new();
-    for l in text.lines() {
-        if let Some(d) = l.strip_prefix("## ") {
-            date = d.trim().to_string();
-        } else if l.starts_with("* ") || l.starts_with("- ") {
-            out.push((date.clone(), l[2..].to_string()));
-        } else if !l.trim().is_empty() && !l.starts_with('#') && !l.starts_with("<!--") {
-            if let Some(last) = out.last_mut() {
-                last.1.push(' ');
-                last.1.push_str(l.trim());
-            }
-        }
-    }
-    out
+pub fn entries(text: &str) -> Vec<(String, String)> {
+    crate::timeline::log_entries(text)
 }
 
 fn cut(s: &str, w: usize) -> String {

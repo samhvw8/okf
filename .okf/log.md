@@ -2,6 +2,9 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-12
+* 20:18 **Creation**: Expose okf as a public Rust library crate (okf::search, okf::cache, okf::bundle, okf::yaml11, okf::validate)
+
 ## 2026-12-07
 * 16:19 **Release**: Release 0.5.0: OKF v0.3 spec and validator upgrade, okf config init for monorepos/workspaces, session-start child-bundle hint, and project renamed to okf tool
 * 12:02 **Update**: Added okf config init, session-start monorepo hint, and updated okf/project-bootstrap skills for monorepo config setup

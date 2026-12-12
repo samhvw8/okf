@@ -400,6 +400,75 @@ pub struct Index {
     tok: Tokenizer,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileHit {
+    pub rel: String,
+    pub doc: usize,
+    pub sec: usize,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusedScore {
+    pub rrf: f32,
+    pub primary: Option<f32>,
+    pub secondary: Option<f32>,
+}
+
+/// Collapse section hits to one entry per file, keeping the highest-ranked section per `doc`.
+pub fn dedup_file_hits<F: Fn(usize) -> String>(hits: &[Hit], rel_of: F) -> Vec<FileHit> {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut out = Vec::new();
+    for h in hits {
+        if seen.insert(h.doc) {
+            out.push(FileHit {
+                rel: rel_of(h.doc),
+                doc: h.doc,
+                sec: h.sec,
+                score: h.score,
+            });
+        }
+    }
+    out
+}
+
+/// Combine two ranked result lists with Reciprocal Rank Fusion (`1 / (k_rrf + rank)`).
+pub fn rrf_fuse<K: Eq + std::hash::Hash + Clone + Ord>(
+    primary: &[(K, f32)],
+    secondary: &[(K, f32)],
+    k_rrf: f32,
+    limit: usize,
+) -> Vec<(K, FusedScore)> {
+    let mut map: std::collections::HashMap<K, FusedScore> = std::collections::HashMap::new();
+    for (rank, (key, score)) in primary.iter().enumerate() {
+        let entry = map.entry(key.clone()).or_insert(FusedScore {
+            rrf: 0.0,
+            primary: None,
+            secondary: None,
+        });
+        entry.rrf += 1.0 / (k_rrf + (rank + 1) as f32);
+        entry.primary = Some(*score);
+    }
+    for (rank, (key, score)) in secondary.iter().enumerate() {
+        let entry = map.entry(key.clone()).or_insert(FusedScore {
+            rrf: 0.0,
+            primary: None,
+            secondary: None,
+        });
+        entry.rrf += 1.0 / (k_rrf + (rank + 1) as f32);
+        entry.secondary = Some(*score);
+    }
+    let mut out: Vec<(K, FusedScore)> = map.into_iter().collect();
+    out.sort_by(|a, b| {
+        b.1.rrf
+            .partial_cmp(&a.1.rrf)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out.truncate(limit);
+    out
+}
+
 #[derive(Clone)]
 pub struct Hit {
     pub doc: usize,
@@ -1392,6 +1461,16 @@ impl Index {
         self.search_with_context_mode(b, q, ctx, limit, per_file, true)
     }
 
+    pub fn search_files(&self, b: &Bundle, q: &str, limit: usize) -> Vec<FileHit> {
+        let hits = self.search(b, q, limit, 1);
+        dedup_file_hits(&hits, |d| b.docs[d].rel.clone())
+    }
+
+    pub fn search_files_fuzzy(&self, b: &Bundle, q: &str, limit: usize) -> (Vec<FileHit>, Vec<(String, Vec<String>)>) {
+        let (hits, approx) = self.search_spec_fuzzy(b, &QuerySpec::plain(q), limit, 1);
+        (dedup_file_hits(&hits, |d| b.docs[d].rel.clone()), approx)
+    }
+
     fn search_with_context_mode(&self, b: &Bundle, q: &str, ctx: Option<&str>, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let Some(c) = ctx.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.search_spec_with_mode(b, &QuerySpec::plain(q), limit, per_file, fuzzy);
@@ -1511,5 +1590,14 @@ mod fuzzy_i18n_tests {
         assert!(tok.tokens("日本語テスト").contains(&"テス".to_string()));
         assert!(tok.tokens("인증을 처리한다").contains(&"인증".to_string()));
         assert_eq!(tok.tokens("表"), vec!["表".to_string()]);
+    }
+
+    #[test]
+    fn rrf_fuse_rewards_agreement_and_keeps_both_scores() {
+        let fused = rrf_fuse(&[("a", 0.9), ("c", 0.7)], &[("c", 8.0), ("b", 5.0)], 60.0, 3);
+        assert_eq!(fused[0].0, "c");
+        assert_eq!(fused[0].1.primary, Some(0.7));
+        assert_eq!(fused[0].1.secondary, Some(8.0));
+        assert_eq!(fused.len(), 3);
     }
 }

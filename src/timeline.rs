@@ -14,6 +14,27 @@ pub enum Kind {
     Log,
 }
 
+/// Extract `(date_heading, entry_text)` rows from `log.md`, keeping wrapped continuation lines attached.
+pub fn log_entries(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut date = String::new();
+    for l in text.lines() {
+        if let Some(d) = l.strip_prefix("## ") {
+            date = d.trim().to_string();
+        } else if l.starts_with("* ") || l.starts_with("- ") {
+            out.push((date.clone(), l[2..].to_string()));
+        } else if !l.trim().is_empty()
+            && !l.starts_with('#')
+            && !l.starts_with("<!--")
+            && let Some(last) = out.last_mut()
+        {
+            last.1.push(' ');
+            last.1.push_str(l.trim());
+        }
+    }
+    out
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Key {
     date: String,

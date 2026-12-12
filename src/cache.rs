@@ -1623,6 +1623,20 @@ impl LoadedCache {
         self.search_with_context_mode(q, ctx, limit, per_file, true)
     }
 
+    pub fn search_files(&self, q: &str, limit: usize) -> Vec<search::FileHit> {
+        let hits = self.search(q, limit, 1);
+        search::dedup_file_hits(&hits, |d| self.doc_rel(d).to_string())
+    }
+
+    pub fn search_files_fuzzy(&self, q: &str, limit: usize) -> (Vec<search::FileHit>, Vec<(String, Vec<String>)>) {
+        self.search_files_spec_fuzzy(&search::QuerySpec::plain(q), limit)
+    }
+
+    pub fn search_files_spec_fuzzy(&self, spec: &search::QuerySpec, limit: usize) -> (Vec<search::FileHit>, Vec<(String, Vec<String>)>) {
+        let (hits, approx) = self.search_spec_fuzzy(spec, limit, 1);
+        (search::dedup_file_hits(&hits, |d| self.doc_rel(d).to_string()), approx)
+    }
+
     fn search_with_context_mode(&self, q: &str, ctx: Option<&str>, limit: usize, per_file: usize, fuzzy: bool) -> (Vec<Hit>, Vec<(String, Vec<String>)>) {
         let Some(c) = ctx.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.search_spec_with_mode(&search::QuerySpec::plain(q), limit, per_file, fuzzy);

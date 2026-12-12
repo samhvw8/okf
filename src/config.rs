@@ -660,6 +660,7 @@ pub fn report(scope: &Scope, json: bool, out: &mut Vec<u8>) -> std::io::Result<u
     Ok(errors.len())
 }
 
+#[cfg(feature = "cli")]
 #[derive(clap::Subcommand)]
 pub enum ConfigCmd {
     /// Preview or write okf.config.toml for a monorepo, workspace, or user config.
@@ -694,6 +695,7 @@ pub enum ConfigCmd {
 /// Child `.okf/` bundles inside `project_dir` (up to `MAX_CHILDREN` levels below it),
 /// excluding `own_bundle` and any symlink that resolves outside `project_dir`.
 /// Returns sorted `(canonical_bundle_root, depth)` pairs.
+#[cfg(feature = "cli")]
 pub fn unscoped_child_bundles(project_dir: &Path, own_bundle: &Path) -> Vec<(PathBuf, usize)> {
     let canon_proj = canon(project_dir);
     let canon_own = canon(own_bundle);
@@ -714,6 +716,7 @@ pub fn unscoped_child_bundles(project_dir: &Path, own_bundle: &Path) -> Vec<(Pat
     out
 }
 
+#[cfg(feature = "cli")]
 fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
@@ -726,6 +729,7 @@ fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[cfg(feature = "cli")]
 fn detect_monorepo_marker(dir: &Path) -> Option<&'static str> {
     for file in ["pnpm-workspace.yaml", "turbo.json", "nx.json", "lerna.json", "go.work", "rush.json"] {
         if dir.join(file).is_file() {
@@ -753,6 +757,7 @@ fn detect_monorepo_marker(dir: &Path) -> Option<&'static str> {
     None
 }
 
+#[cfg(feature = "cli")]
 fn toml_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -774,11 +779,13 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
+#[cfg(feature = "cli")]
 fn toml_string_array(items: &[String]) -> String {
     let quoted: Vec<String> = items.iter().map(|s| toml_quote(s)).collect();
     format!("[{}]", quoted.join(", "))
 }
 
+#[cfg(feature = "cli")]
 fn dedup_preserve(items: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
@@ -790,6 +797,7 @@ fn dedup_preserve(items: &[String]) -> Vec<String> {
 }
 
 /// Preview or write `okf.config.toml` (`okf config init`).
+#[cfg(feature = "cli")]
 pub fn init(cmd: &ConfigCmd, cwd: &Path, out: &mut Vec<u8>) -> anyhow::Result<()> {
     use std::io::Write;
     let ConfigCmd::Init { dir, yes, force, user, children, also, no_always, always } = cmd;

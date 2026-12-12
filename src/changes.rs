@@ -580,7 +580,7 @@ pub fn parse_when(s: &str, end_of_day: bool) -> Result<i64> {
 fn log_entries(root: &Path, since: i64, until: i64) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(root.join("log.md")) else { return Vec::new() };
     let mut out = Vec::new();
-    for (date, entry) in crate::log::entries(&text) {
+    for (date, entry) in crate::timeline::log_entries(&text) {
         let Ok(d) = NaiveDate::parse_from_str(date.split_whitespace().next().unwrap_or(""), "%Y-%m-%d") else { continue };
         let hm = entry.get(..5).filter(|p| p.as_bytes()[2] == b':' && entry[5..].starts_with(' ')).and_then(|p| chrono::NaiveTime::parse_from_str(p, "%H:%M").ok());
         let to_ts = |dt: NaiveDateTime| Local.from_local_datetime(&dt).earliest().map(|x| x.timestamp());
@@ -601,7 +601,7 @@ fn fmt_time(ts: i64) -> String {
     if t.date_naive() == Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%m-%d %H:%M").to_string() }
 }
 
-pub(crate) fn fmt_full(ts: i64) -> String {
+pub fn fmt_full(ts: i64) -> String {
     Local.timestamp_opt(ts, 0).earliest().map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "?".to_string())
 }
 

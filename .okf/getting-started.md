@@ -38,6 +38,8 @@ It reads only the bundle. It runs no daemon, calls no model, and writes no index
 | `okf install [--yes] [--check] [--harness h,...] [--no-ccp] [--no-stop] [--force]`, `okf uninstall` | Put the okf skill and hooks into the agent harnesses on this machine: Claude Code through ccp when it is installed, else as a plugin; Codex as the same plugin through `codex plugin`; opencode, omp, pi and agy as files of okf's own. `--harness` takes `claude`, `ccp`, `codex`, `opencode`, `omp`, `pi`, `agy`. Prints the plan; `--yes` applies it; `--check` exits 1 when an installed file differs from this binary. It never edits a file another program owns. See [the decision](/decisions/2026-12-02-hooks-in-repo-okf-install.md). |
 | `okf batch` (hidden) | Many queries in one process, for the evaluation. |
 
+`okf` is also a Rust library crate ([decision](decisions/2026-12-12-public-rust-library.md)): depend on `okf = { git = "https://github.com/samhvw8/okf", default-features = false }` for `LoadedCache::open_or_build`, `search_files_fuzzy`, `search::rrf_fuse`, `bundle::strip_generated_blocks`, `validate::split_frontmatter`, and `yaml11::safe_load`.
+
 The bundle is the nearest `.okf/` from the working directory up to the git root, or `--bundle <dir>`. `okf show` alone also takes the bundle from a filesystem path. `okf find` and the prompt hook also search the bundles an `okf.config.toml` adds (see `okf config`); with no such file they scan up to 4 levels down when the working directory has no bundle. A bundle may have a `.okfignore` at its root listing folders (e.g. `novels/`) or file paths to skip by default in `find` and `wake` (blank lines and `#` comments are skipped, no globs).
 
 # Build and test

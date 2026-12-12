@@ -1064,6 +1064,35 @@ pub fn link_targets(from: &str, text: &str) -> Vec<String> {
     out
 }
 
+/// Strip auto-generated marker blocks (`<!-- related:begin -->...<!-- related:end -->` and
+/// `<!-- okf:index ... -->...<!-- /okf:index -->`) before hashing or embedding.
+pub fn strip_generated_blocks(text: &str) -> String {
+    const PAIRS: [(&str, &str); 2] = [
+        ("<!-- related:begin", "<!-- related:end"),
+        ("<!-- okf:index", "<!-- /okf:index"),
+    ];
+    let mut cur = text.to_string();
+    for (begin_pat, end_pat) in PAIRS {
+        let mut next = String::with_capacity(cur.len());
+        let mut rest = cur.as_str();
+        while let Some(start) = rest.find(begin_pat) {
+            next.push_str(&rest[..start]);
+            if let Some(rel_end) = rest[start..].find(end_pat) {
+                let after = &rest[start + rel_end..];
+                if let Some(close) = after.find("-->") {
+                    rest = &after[close + 3..];
+                    continue;
+                }
+            }
+            rest = "";
+            break;
+        }
+        next.push_str(rest);
+        cur = next;
+    }
+    cur.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1104,11 @@ mod tests {
             link_targets("dir/doc.md", t),
             vec!["sub/index.md", "a.md", "dir/a.md", "x/y.md", "c.md", "dir/z.md"]
         );
+    }
+
+    #[test]
+    fn strips_generated_comment_blocks() {
+        let raw = "Body text.\n\n<!-- related:begin (generated) -->\n- link\n<!-- related:end -->\n\nTail.\n<!-- okf:index start -->\n* [A](a.md)\n<!-- /okf:index -->";
+        assert_eq!(strip_generated_blocks(raw), "Body text.\n\n\n\nTail.");
     }
 }
