@@ -37,7 +37,7 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 
 1. Update the binary the way it was installed: `mise up github:samhvw8/okf`, or run the `curl` line from Setup again.
 2. Run `okf install --check`. When it reports a difference, run `okf install --yes`.
-3. With ccp: `ccp source update samhvw8/okf` updates the skill and the hooks, then sync mirrored harnesses with `ccp omp sync && ccp opencode sync && ccp agy sync`.
+3. With hordo: `hordo source update samhvw8/okf` updates the skill and the hooks, then sync mirrored harnesses with `hordo omp sync && hordo opencode sync && hordo agy sync && hordo codex sync && hordo pi sync`.
 
 ## Stale
 
