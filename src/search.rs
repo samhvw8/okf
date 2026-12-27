@@ -469,7 +469,7 @@ pub fn rrf_fuse<K: Eq + std::hash::Hash + Clone + Ord>(
     out
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Hit {
     pub doc: usize,
     pub sec: usize,
@@ -1547,6 +1547,439 @@ pub fn snippet(tok: &Index, d: &Doc, s: Option<&Section>, q: &str, max: usize) -
         s = s.chars().take(max).collect::<String>() + "…";
     }
     s
+}
+
+/// Edge provenance attached to a hit returned by [`expand_hits_epistemic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaEdge {
+    pub from: String,
+    pub kind: &'static str,
+    pub direction: &'static str,
+}
+
+/// A hit after opt-in 1-hop typed epistemic graph expansion.
+#[derive(Debug, Clone)]
+pub struct ExpandedHit {
+    pub hit: Hit,
+    pub base_score: f32,
+    pub graph_boost: f32,
+    pub graph_expanded: bool,
+    pub via_edges: Vec<ViaEdge>,
+}
+
+/// Alert surfaced for `SUPERSEDES` or `CONTRADICTS` edges connected to top hits.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EpistemicAlert {
+    pub kind: &'static str,
+    pub source: String,
+    pub target: String,
+}
+
+fn epistemic_edge_weight(kind: &str) -> f32 {
+    match kind {
+        "SUPERSEDES" => 0.85,
+        "CONTRADICTS" => 0.48,
+        "CORROBORATES" => 0.35,
+        "EXTENDS" => 0.30,
+        "COMPLEMENTS" => 0.25,
+        _ => 0.10,
+    }
+}
+
+fn epistemic_priority(kind: &str) -> u8 {
+    match kind {
+        "SUPERSEDES" => 5,
+        "CONTRADICTS" => 4,
+        "CORROBORATES" => 3,
+        "EXTENDS" => 2,
+        "COMPLEMENTS" => 1,
+        _ => 0,
+    }
+}
+
+/// Opt-in 1-hop typed epistemic graph expansion over `base_hits`.
+///
+/// Leaves all standard BM25 scoring untouched. Promotes active `SUPERSEDES` replacements
+/// over deprecated traps, surfaces active `CONTRADICTS` guardrails, and returns
+/// deduplicated `EpistemicAlert`s incident to the final hits.
+pub fn expand_hits_epistemic(
+    b: &Bundle,
+    base_hits: &[Hit],
+    limit: usize,
+    per_file: usize,
+) -> (Vec<ExpandedHit>, Vec<EpistemicAlert>) {
+    if base_hits.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let at: FxHashMap<&str, usize> = b.docs.iter().enumerate().map(|(i, d)| (d.rel.as_str(), i)).collect();
+    let eligible = |i: usize| !b.docs[i].is_index && !b.docs[i].is_log;
+    let is_dep = |i: usize| {
+        let m = &b.docs[i].meta;
+        m.is_superseded() || m.status.eq_ignore_ascii_case("deprecated")
+    };
+
+    // Track strongest typed directed edge per (src, dst) pair.
+    let mut directed: FxHashMap<(usize, usize), &'static str> = FxHashMap::default();
+    let mut insert_edge = |src: usize, dst: usize, kind: &'static str| {
+        if src == dst || !eligible(src) || !eligible(dst) {
+            return;
+        }
+        directed
+            .entry((src, dst))
+            .and_modify(|cur| {
+                if epistemic_priority(kind) > epistemic_priority(cur) {
+                    *cur = kind;
+                }
+            })
+            .or_insert(kind);
+    };
+
+    for (i, d) in b.docs.iter().enumerate() {
+        if !eligible(i) {
+            continue;
+        }
+        if !d.meta.superseded_by.is_empty() {
+            if let Some(&rep) = at.get(d.meta.superseded_by.as_str()) {
+                // Replacement supersedes deprecated doc.
+                insert_edge(rep, i, "SUPERSEDES");
+            }
+        }
+        for (kind, target) in &d.meta.epistemic {
+            if let Some(&j) = at.get(target.as_str()) {
+                insert_edge(i, j, kind.as_str());
+            }
+        }
+        for l in &d.links {
+            if let Some(&j) = at.get(l.as_str()) {
+                insert_edge(i, j, "LINKS_TO");
+            }
+        }
+    }
+
+    // Build undirected adjacency list with direction metadata and non-anchor degree.
+    let mut adj: Vec<Vec<(usize, &'static str, &'static str)>> = vec![Vec::new(); b.docs.len()];
+    let mut degree: Vec<usize> = vec![0; b.docs.len()];
+    for (&(src, dst), &kind) in &directed {
+        adj[src].push((dst, kind, "outbound"));
+        adj[dst].push((src, kind, "inbound"));
+        degree[src] += 1;
+        degree[dst] += 1;
+    }
+
+    // Per-doc base score using the same best + SECOND_SECTION_SHARE rule as BM25 ranking.
+    let mut base_doc_score: FxHashMap<usize, (f32, usize)> = FxHashMap::default();
+    let mut seed_docs: Vec<(usize, f32)> = Vec::new();
+    for h in base_hits {
+        let entry = base_doc_score.entry(h.doc).or_insert((0.0, 0));
+        if entry.1 == 0 {
+            entry.0 = h.score;
+        } else if entry.1 == 1 {
+            entry.0 += SECOND_SECTION_SHARE * h.score;
+        }
+        entry.1 += 1;
+        if eligible(h.doc) && seed_docs.len() < 3 && !seed_docs.iter().any(|(d, _)| *d == h.doc) {
+            seed_docs.push((h.doc, h.score));
+        }
+    }
+
+    let mut contribs: FxHashMap<usize, Vec<f32>> = FxHashMap::default();
+    let mut via_map: FxHashMap<usize, Vec<ViaEdge>> = FxHashMap::default();
+    let mut promoted_supersedes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (rank_idx, (seed_doc, _)) in seed_docs.iter().enumerate() {
+        let seed_score = base_doc_score.get(seed_doc).map(|x| x.0).unwrap_or(0.0);
+        if seed_score <= 0.0 {
+            continue;
+        }
+        let seed_dep = is_dep(*seed_doc);
+        let seed_sup = b.docs[*seed_doc].meta.is_superseded();
+        let rank_decay = 1.0 / (1.0 + 0.35 * rank_idx as f32);
+
+        for &(nbr, kind, direction) in &adj[*seed_doc] {
+            let nbr_dep = is_dep(nbr);
+            let weight = epistemic_edge_weight(kind);
+            let mut eff_score = seed_score;
+            if kind == "SUPERSEDES" {
+                if seed_dep && !nbr_dep {
+                    let pen = if seed_sup { SUPERSEDED_PENALTY } else { 0.7 };
+                    eff_score = seed_score / pen;
+                    promoted_supersedes.insert(nbr);
+                } else if nbr_dep {
+                    continue;
+                }
+            } else if kind == "CONTRADICTS" && seed_dep && !nbr_dep {
+                let pen = if seed_sup { SUPERSEDED_PENALTY } else { 0.7 };
+                eff_score = seed_score / pen;
+            }
+            let deg_damp = 1.0 / (2.5 + degree[nbr].max(1) as f32).log2();
+            let mut c = eff_score * weight * rank_decay * deg_damp;
+            if nbr_dep {
+                let pen = if b.docs[nbr].meta.is_superseded() { SUPERSEDED_PENALTY } else { 0.7 };
+                c *= pen;
+            }
+            if c <= 0.0 {
+                continue;
+            }
+            contribs.entry(nbr).or_default().push(c);
+            let via = via_map.entry(nbr).or_default();
+            let edge = ViaEdge { from: b.docs[*seed_doc].rel.clone(), kind, direction };
+            if !via.contains(&edge) {
+                via.push(edge);
+            }
+        }
+    }
+
+    // Collect every candidate doc (from base_hits and 1-hop graph reach).
+    let mut doc_scores: FxHashMap<usize, (f32, f32, bool)> = FxHashMap::default();
+    for (&doc, &(bs, _)) in &base_doc_score {
+        doc_scores.insert(doc, (bs, 0.0, false));
+    }
+    for (nbr, cs) in contribs {
+        let mut sorted = cs;
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let boost = sorted[0] + 0.15 * sorted[1..].iter().sum::<f32>();
+        if let Some(entry) = doc_scores.get_mut(&nbr) {
+            entry.1 = boost;
+        } else {
+            doc_scores.insert(nbr, (0.0, boost, true));
+        }
+    }
+    // Ensure a promoted active SUPERSEDES replacement strictly beats the deprecated seed it replaces.
+    for &rep in &promoted_supersedes {
+        let max_dep_score = adj[rep]
+            .iter()
+            .filter(|&&(nbr, kind, _)| kind == "SUPERSEDES" && is_dep(nbr))
+            .filter_map(|&(nbr, _, _)| doc_scores.get(&nbr).map(|x| x.0 + x.1))
+            .fold(0.0f32, f32::max);
+        if let Some(entry) = doc_scores.get_mut(&rep) {
+            let total = entry.0 + entry.1;
+            if max_dep_score > 0.0 && total <= max_dep_score {
+                entry.1 = (max_dep_score - entry.0) + 0.01;
+            }
+        }
+    }
+
+    let mut doc_order: Vec<(usize, f32, f32, f32, bool)> = doc_scores
+        .into_iter()
+        .map(|(doc, (bs, gb, exp))| (doc, bs + gb, bs, gb, exp))
+        .collect();
+    doc_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+
+    let mut all_hits: Vec<ExpandedHit> = Vec::new();
+    let mut seen_docs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (doc, total, bs, gb, exp) in doc_order {
+        if all_hits.len() >= limit {
+            break;
+        }
+        let via_edges = via_map.remove(&doc).unwrap_or_default();
+        if exp {
+            let sec = if b.docs[doc].sections.is_empty() { usize::MAX } else { 0 };
+            all_hits.push(ExpandedHit {
+                hit: Hit { doc, sec, score: total },
+                base_score: bs,
+                graph_boost: gb,
+                graph_expanded: true,
+                via_edges,
+            });
+            seen_docs.insert(doc);
+        } else {
+            let mut count = 0usize;
+            for h in base_hits.iter().filter(|h| h.doc == doc) {
+                if count >= per_file || all_hits.len() >= limit {
+                    break;
+                }
+                all_hits.push(ExpandedHit {
+                    hit: Hit { doc: h.doc, sec: h.sec, score: if count == 0 { total } else { h.score } },
+                    base_score: bs,
+                    graph_boost: gb,
+                    graph_expanded: false,
+                    via_edges: via_edges.clone(),
+                });
+                count += 1;
+            }
+            if count > 0 {
+                seen_docs.insert(doc);
+            }
+        }
+    }
+
+    let mut alerts: Vec<EpistemicAlert> = Vec::new();
+    for &doc in &seen_docs {
+        for &(nbr, kind, direction) in &adj[doc] {
+            if !matches!(kind, "SUPERSEDES" | "CONTRADICTS") {
+                continue;
+            }
+            let (src, dst) = if direction == "outbound" { (doc, nbr) } else { (nbr, doc) };
+            alerts.push(EpistemicAlert {
+                kind,
+                source: b.docs[src].rel.clone(),
+                target: b.docs[dst].rel.clone(),
+            });
+        }
+    }
+    alerts.sort();
+    alerts.dedup();
+    (all_hits, alerts)
+}
+
+/// One near-duplicate candidate returned by [`check_duplicate`].
+#[derive(Debug, Clone)]
+pub struct DupMatch {
+    pub path: String,
+    pub title: String,
+    pub similarity: f32,
+    pub bm25_score: f32,
+    pub reason: String,
+}
+
+/// Pre-authoring near-duplicate check result.
+#[derive(Debug, Clone)]
+pub struct DuplicateReport {
+    pub query: String,
+    pub create_safety: &'static str,
+    pub matches: Vec<DupMatch>,
+}
+
+fn atomic_leaves(text: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let folded = fold_diacritics(&text.to_lowercase());
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut std::collections::HashSet<String>| {
+        if cur.is_empty() {
+            return;
+        }
+        let s = std::mem::take(cur);
+        if (s.len() >= 2 || s.chars().any(is_cjk_or_hangul)) && !STOP.contains(&s.as_str()) {
+            out.insert(s);
+        }
+    };
+    for c in folded.chars() {
+        if c.is_alphanumeric() {
+            if is_cjk_or_hangul(c) {
+                flush(&mut cur, &mut out);
+                out.insert(c.to_string());
+            } else {
+                cur.push(c);
+            }
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.iter().filter(|x| b.contains(*x)).count();
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 { 0.0 } else { inter as f32 / union as f32 }
+}
+
+/// Evaluate a candidate title/topic against all non-index, non-log concepts before authoring.
+pub fn check_duplicate(b: &Bundle, ix: &Index, candidate: &str, limit: usize) -> DuplicateReport {
+    let cand_norm = norm_exact(candidate);
+    let cand_full: std::collections::HashSet<String> = ix.tok.tokens(candidate).into_iter().collect();
+    let cand_leaf = atomic_leaves(candidate);
+    if cand_norm.is_empty() && cand_full.is_empty() {
+        return DuplicateReport {
+            query: candidate.to_string(),
+            create_safety: "unknown",
+            matches: Vec::new(),
+        };
+    }
+    let bm25_by_rel: FxHashMap<String, f32> = ix
+        .search_files(b, candidate, b.docs.len().max(1))
+        .into_iter()
+        .map(|fh| (fh.rel, fh.score))
+        .collect();
+
+    let mut evaluated: Vec<(u8, f32, f32, String, String, String, &'static str)> = Vec::new();
+    for d in &b.docs {
+        if d.is_index || d.is_log {
+            continue;
+        }
+        let title = d.meta.title.as_str();
+        let file_stem = d.rel.rsplit('/').next().unwrap_or(&d.rel).trim_end_matches(".md");
+        let mut exact = false;
+        let mut best_sim = 0.0f32;
+        for target in std::iter::once(title)
+            .chain(std::iter::once(file_stem))
+            .chain(d.meta.aliases.iter().map(String::as_str))
+        {
+            let tn = norm_exact(target);
+            if !cand_norm.is_empty() && !tn.is_empty() && cand_norm == tn {
+                exact = true;
+                best_sim = 1.0;
+                break;
+            }
+            let tl = atomic_leaves(target);
+            let tf: std::collections::HashSet<String> = ix.tok.tokens(target).into_iter().collect();
+            let sim = jaccard(&cand_leaf, &tl).max(jaccard(&cand_full, &tf));
+            if sim > best_sim {
+                best_sim = sim;
+            }
+        }
+        let combined = format!("{title} {file_stem} {}", d.meta.aliases.join(" "));
+        let combined_leaf = atomic_leaves(&combined);
+        best_sim = best_sim.max(jaccard(&cand_leaf, &combined_leaf));
+
+        let mut structural_leaf = combined_leaf;
+        for s in &d.sections {
+            if let Some(h) = s.headings.last() {
+                structural_leaf.extend(atomic_leaves(h));
+            }
+        }
+        let coverage = if cand_leaf.is_empty() {
+            0.0
+        } else {
+            cand_leaf.iter().filter(|x| structural_leaf.contains(*x)).count() as f32 / cand_leaf.len() as f32
+        };
+        let bm25_score = bm25_by_rel.get(&d.rel).copied().unwrap_or(0.0);
+        if !exact && best_sim == 0.0 && bm25_score <= 0.0 {
+            continue;
+        }
+        let (tier, tier_rank, reason) = if exact {
+            ("exists", 2u8, "exact normalized title/stem/alias match".to_string())
+        } else if best_sim >= 0.85 {
+            ("exists", 2u8, format!("high title/alias token overlap ({best_sim:.2} >= 0.85)"))
+        } else if best_sim >= 0.45 {
+            ("probable", 1u8, format!("partial title/alias token overlap ({best_sim:.2} >= 0.45)"))
+        } else if bm25_score > 0.0 && coverage >= 0.60 {
+            (
+                "probable",
+                1u8,
+                format!("strong BM25 hit ({bm25_score:.2}) with {:.0}% query-token coverage in title/headings/aliases", coverage * 100.0),
+            )
+        } else {
+            ("unknown", 0u8, "low token overlap".to_string())
+        };
+        let sim_out = if exact { 1.0 } else { (best_sim.max(coverage * 0.85) * 10_000.0).round() / 10_000.0 };
+        evaluated.push((tier_rank, sim_out, (bm25_score * 10_000.0).round() / 10_000.0, d.rel.clone(), d.meta.title.clone(), reason, tier));
+    }
+    evaluated.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let create_safety = evaluated
+        .first()
+        .map(|e| e.6)
+        .filter(|t| matches!(*t, "exists" | "probable"))
+        .unwrap_or("unknown");
+    let matches = evaluated
+        .into_iter()
+        .take(limit.max(1))
+        .map(|(_, similarity, bm25_score, path, title, reason, _)| DupMatch { path, title, similarity, bm25_score, reason })
+        .collect();
+    DuplicateReport { query: candidate.to_string(), create_safety, matches }
 }
 
 #[cfg(test)]

@@ -60,6 +60,89 @@ fn cut(s: &str, w: usize) -> String {
     if w == 0 || s.chars().count() <= w { s.to_string() } else { s.chars().take(w).collect::<String>() + "…" }
 }
 
+/// Append a one-line entry at the top of today's newest-first `## YYYY-MM-DD` section.
+/// Preserves UTF-8 BOM, skips `## ` headings inside fenced code blocks, refuses escaping
+/// symlinks, and writes atomically. Returns the date string (`YYYY-MM-DD`).
+pub fn add_entry(root: &Path, kind: &str, text: &str) -> Result<String> {
+    if text.contains('\n') {
+        bail!("a log entry is one line");
+    }
+    let p = root.join("log.md");
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if p.exists() || std::fs::symlink_metadata(&p).is_ok() {
+        let canon_p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !canon_p.starts_with(&canon_root) {
+            bail!("refusing to write log.md: symlink points outside bundle");
+        }
+    }
+    let now = chrono::Local::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let raw = if p.exists() { std::fs::read_to_string(&p)? } else { "# Update Log\n".to_string() };
+    let (bom, body) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", raw.as_str()),
+    };
+    let entry = format!("* {} **{kind}**: {text}", now.format("%H:%M"));
+    let lines: Vec<&str> = body.lines().collect();
+    let mut fence: Option<(char, usize)> = None;
+    let mut first_date: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if let Some((fc, flen)) = fence {
+            let run = t.bytes().take_while(|&b| b == fc as u8).count();
+            if run >= flen && t[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            let run = t.bytes().take_while(|&b| b == b'`').count();
+            if !t[run..].contains('`') {
+                fence = Some(('`', run));
+                continue;
+            }
+        } else if t.starts_with("~~~") {
+            let run = t.bytes().take_while(|&b| b == b'~').count();
+            fence = Some(('~', run));
+            continue;
+        }
+        if line.starts_with("## ") {
+            first_date = Some(idx);
+            break;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    match first_date {
+        Some(i) if lines[i][3..].trim() == today => {
+            out.extend(lines[..=i].iter().map(|s| s.to_string()));
+            out.push(entry);
+            out.extend(lines[i + 1..].iter().map(|s| s.to_string()));
+        }
+        Some(i) => {
+            out.extend(lines[..i].iter().map(|s| s.to_string()));
+            out.push(format!("## {today}"));
+            out.push(entry);
+            out.push(String::new());
+            out.extend(lines[i..].iter().map(|s| s.to_string()));
+        }
+        None => {
+            out.extend(lines.iter().map(|s| s.to_string()));
+            if out.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                out.push(String::new());
+            }
+            out.push(format!("## {today}"));
+            out.push(entry);
+        }
+    }
+    let mut s = String::from(bom);
+    s.push_str(&out.join("\n"));
+    s.push('\n');
+    let tmp = root.join(".log.md.tmp");
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(today)
+}
+
 pub fn run(root: &Path, cmd: LogCmd) -> Result<()> {
     let p = root.join("log.md");
     match cmd {
@@ -88,43 +171,7 @@ pub fn run(root: &Path, cmd: LogCmd) -> Result<()> {
                 [_, msg] => msg.as_str(),
                 _ => bail!("okf log add takes [bundle] <text>"),
             };
-            if text.contains('\n') {
-                bail!("a log entry is one line");
-            }
-            let now = chrono::Local::now();
-            let today = now.format("%Y-%m-%d").to_string();
-            let t = if p.exists() { std::fs::read_to_string(&p)? } else { "# Update Log\n".to_string() };
-            let entry = format!("* {} **{kind}**: {text}", now.format("%H:%M"));
-            let lines: Vec<&str> = t.lines().collect();
-            let first_date = lines.iter().position(|l| l.starts_with("## "));
-            let mut out: Vec<String> = Vec::new();
-            match first_date {
-                Some(i) if lines[i][3..].trim() == today => {
-                    out.extend(lines[..=i].iter().map(|s| s.to_string()));
-                    out.push(entry);
-                    out.extend(lines[i + 1..].iter().map(|s| s.to_string()));
-                }
-                Some(i) => {
-                    out.extend(lines[..i].iter().map(|s| s.to_string()));
-                    out.push(format!("## {today}"));
-                    out.push(entry);
-                    out.push(String::new());
-                    out.extend(lines[i..].iter().map(|s| s.to_string()));
-                }
-                None => {
-                    out.extend(lines.iter().map(|s| s.to_string()));
-                    if out.last().map(|l| !l.is_empty()).unwrap_or(false) {
-                        out.push(String::new());
-                    }
-                    out.push(format!("## {today}"));
-                    out.push(entry);
-                }
-            }
-            let mut s = out.join("\n");
-            s.push('\n');
-            let tmp = root.join(".log.md.tmp");
-            std::fs::write(&tmp, s)?;
-            std::fs::rename(&tmp, &p)?;
+            let today = add_entry(root, &kind, text)?;
             println!("Added to {} under {today}.", p.display());
         }
     }

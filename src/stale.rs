@@ -56,6 +56,12 @@ pub struct StaleConcept {
     pub files: Vec<Change>,
 }
 
+pub struct DepDrift {
+    pub concept: String,
+    pub concept_date: String,
+    pub newer_deps: Vec<(String, String)>,
+}
+
 pub struct Report {
     pub label: String,
     pub root: PathBuf,
@@ -70,14 +76,98 @@ pub struct Report {
     /// (concept, resource) for a resource: path that is not there, and that git does not
     /// show as deleted after the concept.
     pub gone: Vec<(String, String)>,
+    /// (concept, stale_after) for non-deprecated concepts past their OKF v0.3 §5.5 `stale_after`
+    /// deadline (or with an unparseable non-empty `stale_after`, failing closed).
+    pub expired: Vec<(String, String)>,
+    /// Concepts whose referenced/linked concepts inside the same bundle have a newer timestamp.
+    /// Populated when `--drift` is passed.
+    pub dep_drift: Vec<DepDrift>,
 }
 
 impl Report {
     /// A resource that is not found is shown and does not count: the file can be one git
     /// ignores, or one that is on another machine.
     pub fn is_stale(&self) -> bool {
-        !self.concepts.is_empty() || !self.unowned.is_empty()
+        !self.concepts.is_empty() || !self.unowned.is_empty() || !self.expired.is_empty()
     }
+
+    pub fn has_drift(&self) -> bool {
+        !self.dep_drift.is_empty()
+    }
+}
+
+/// Compare two concept timestamps (preferring RFC 3339 when both parse, else YYYY-MM-DD prefix).
+fn doc_time_key(meta: &crate::bundle::Meta) -> (Option<chrono::DateTime<chrono::Utc>>, String) {
+    let raw = if !meta.generated_at.is_empty() {
+        meta.generated_at.as_str()
+    } else {
+        meta.date.as_str()
+    };
+    let dt = crate::bundle::parse_rfc3339_or_date(raw);
+    let ymd = raw.get(..10).filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-').unwrap_or("").to_string();
+    (dt, ymd)
+}
+
+fn find_expired_and_drift(bundle: &crate::bundle::Bundle, want_drift: bool) -> (Vec<(String, String)>, Vec<DepDrift>) {
+    let now_utc = chrono::Utc::now();
+    let mut expired = Vec::new();
+    for d in &bundle.docs {
+        if d.is_index || d.is_log || d.meta.is_superseded() || d.meta.status.eq_ignore_ascii_case("deprecated") {
+            continue;
+        }
+        if crate::bundle::is_stale_after(&d.meta.stale_after, &d.meta.date, now_utc) {
+            expired.push((d.rel.clone(), d.meta.stale_after.clone()));
+        }
+    }
+    expired.sort();
+
+    let mut dep_drift = Vec::new();
+    if want_drift {
+        let mut by_rel: HashMap<&str, (Option<chrono::DateTime<chrono::Utc>>, String)> = HashMap::new();
+        for d in &bundle.docs {
+            if !d.is_index && !d.is_log {
+                by_rel.insert(d.rel.as_str(), doc_time_key(&d.meta));
+            }
+        }
+        for d in &bundle.docs {
+            if d.is_index || d.is_log || d.meta.is_superseded() || d.meta.status.eq_ignore_ascii_case("deprecated") {
+                continue;
+            }
+            let (c_dt, c_ymd) = doc_time_key(&d.meta);
+            if c_dt.is_none() && c_ymd.is_empty() {
+                continue;
+            }
+            let c_disp = if !d.meta.generated_at.is_empty() { d.meta.generated_at.clone() } else { c_ymd.clone() };
+            let mut newer: BTreeMap<String, String> = BTreeMap::new();
+            for target in d.links.iter().chain(d.meta.source_refs.iter()) {
+                if target == &d.rel {
+                    continue;
+                }
+                let Some((dep_dt, dep_ymd)) = by_rel.get(target.as_str()) else { continue };
+                let is_newer = match (c_dt, *dep_dt) {
+                    (Some(a), Some(b)) => b > a,
+                    _ => !c_ymd.is_empty() && !dep_ymd.is_empty() && dep_ymd > &c_ymd,
+                };
+                if is_newer {
+                    let dep_disp = if let Some(b) = dep_dt {
+                        b.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    } else {
+                        dep_ymd.clone()
+                    };
+                    newer.insert(target.clone(), dep_disp);
+                }
+            }
+            if !newer.is_empty() {
+                dep_drift.push(DepDrift {
+                    concept: d.rel.clone(),
+                    concept_date: c_disp,
+                    newer_deps: newer.into_iter().collect(),
+                });
+            }
+        }
+        dep_drift.sort_by(|a, b| a.concept.cmp(&b.concept));
+    }
+    (expired, dep_drift)
 }
 
 fn mtime(p: &Path) -> Option<i64> {
@@ -389,14 +479,29 @@ fn claim(raw: &str, project: &Path, concept_dir: &str) -> Claim {
     Claim::Gone(cands.into_iter().filter(|c| !in_bundle(c)).collect())
 }
 
-pub fn check(root: &Path, label: &str) -> Result<Report> {
-    let mut rep = Report { label: label.to_string(), root: root.to_path_buf(), project: None, files_checked: 0, bundle_time: 0, reviewed: None, concepts: Vec::new(), unowned: Vec::new(), gone: Vec::new() };
+pub fn check(root: &Path, label: &str, want_drift: bool) -> Result<Report> {
+    let mut rep = Report {
+        label: label.to_string(),
+        root: root.to_path_buf(),
+        project: None,
+        files_checked: 0,
+        bundle_time: 0,
+        reviewed: None,
+        concepts: Vec::new(),
+        unowned: Vec::new(),
+        gone: Vec::new(),
+        expired: Vec::new(),
+        dep_drift: Vec::new(),
+    };
+    let bundle = load_with(root, LoadOpts { ignore: false, count_ignored: false })?;
+    let (expired, dep_drift) = find_expired_and_drift(&bundle, want_drift);
+    rep.expired = expired;
+    rep.dep_drift = dep_drift;
     if root.file_name().is_none_or(|n| n != ".okf") {
         return Ok(rep);
     }
     let project = crate::gate::default_repo_root(root);
     let project = std::fs::canonicalize(&project).unwrap_or(project);
-    let bundle = load_with(root, LoadOpts { ignore: false, count_ignored: false })?;
     let upkeep = crate::hook::parse_upkeep_config(root);
     let filter = crate::hook::CodeFilter::new(&upkeep.ignore)?;
 
@@ -592,10 +697,13 @@ fn list(out: &mut Vec<u8>, files: &[Change]) -> Result<()> {
     Ok(())
 }
 
-/// okf stale: one report per bundle. With check, an error (exit 1) when any bundle is stale.
-pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: bool, out: &mut Vec<u8>) -> Result<()> {
-    let reports: Vec<Report> = bundles.iter().map(|(root, label, _)| check(root, label)).collect::<Result<_>>()?;
-    let stale = reports.iter().filter(|r| r.is_stale()).count();
+/// okf stale: one report per bundle. With check, an error (exit 1) when any bundle is stale
+/// (or has dependency drift when `want_drift` is set).
+pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: bool, want_drift: bool, out: &mut Vec<u8>) -> Result<()> {
+    let reports: Vec<Report> = bundles.iter().map(|(root, label, _)| check(root, label, want_drift)).collect::<Result<_>>()?;
+    let stale = reports.iter().filter(|r| r.is_stale() || (want_drift && r.has_drift())).count();
+    let with_code = reports.iter().filter(|r| r.project.is_some()).count();
+    let code_stale = reports.iter().filter(|r| !r.concepts.is_empty() || !r.unowned.is_empty()).count();
     if as_json {
         let pairs = |v: &[Change]| {
             v.iter()
@@ -611,29 +719,54 @@ pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: boo
         let v: Vec<_> = reports
             .iter()
             .map(|r| {
-                json!({
+                let mut obj = json!({
                     "bundle": r.root, "label": r.label, "project": r.project, "stale": r.is_stale(),
                     "files_checked": r.files_checked, "bundle_changed": r.bundle_time, "reviewed": r.reviewed,
                     "concepts": r.concepts.iter().map(|c| json!({"concept": c.concept, "changed": c.time, "newer_code": pairs(&c.files)})).collect::<Vec<_>>(),
                     "no_concept": pairs(&r.unowned),
                     "resource_not_found": r.gone.iter().map(|(c, p)| json!({"concept": c, "resource": p})).collect::<Vec<_>>(),
-                })
+                    "expired": r.expired.iter().map(|(c, sa)| json!({"concept": c, "stale_after": sa})).collect::<Vec<_>>(),
+                });
+                if want_drift {
+                    obj["dep_drift"] = json!(r.dep_drift.iter().map(|d| json!({
+                        "concept": d.concept,
+                        "concept_date": d.concept_date,
+                        "newer_dependencies": d.newer_deps.iter().map(|(f, t)| json!({"file": f, "updated": t})).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>());
+                }
+                obj
             })
             .collect();
         writeln!(out, "{}", serde_json::to_string_pretty(&json!({"stale_bundles": stale, "bundles": v}))?)?;
     } else {
-        let with_code = reports.iter().filter(|r| r.project.is_some()).count();
         if stale == 0 {
             writeln!(out, "Up to date: no code is newer than its knowledge ({with_code} bundle(s) with a code folder checked).")?;
-        } else {
+        } else if stale == code_stale && with_code > 0 {
             writeln!(out, "{stale} of {with_code} bundle(s) have code newer than their knowledge.")?;
+        } else {
+            writeln!(out, "{stale} bundle(s) are stale ({with_code} with a code folder checked).")?;
         }
         for r in &reports {
             let Some(project) = &r.project else {
-                writeln!(out, "\n{}: not checked, the bundle is the folder itself (no code folder beside it)", r.label)?;
+                if !r.is_stale() && !(want_drift && r.has_drift()) {
+                    writeln!(out, "\n{}: up to date (standalone bundle, no code folder beside it)", r.label)?;
+                } else {
+                    writeln!(out, "\n{}: standalone bundle ({} expired, {} dependency drift)", r.label, r.expired.len(), r.dep_drift.len())?;
+                    for (c, sa) in &r.expired {
+                        writeln!(out, "  {c}: expired stale_after ({sa})")?;
+                    }
+                    if want_drift {
+                        for d in &r.dep_drift {
+                            writeln!(out, "  {c} ({cd}) cites newer concept(s):", c = d.concept, cd = d.concept_date)?;
+                            for (f, t) in d.newer_deps.iter().take(MAX_SHOWN) {
+                                writeln!(out, "    {t}  {f}")?;
+                            }
+                        }
+                    }
+                }
                 continue;
             };
-            if !r.is_stale() {
+            if !r.is_stale() && !(want_drift && r.has_drift()) {
                 writeln!(out, "\n{}: up to date ({} files in {}, bundle last changed {})", r.label, r.files_checked, project.display(), crate::changes::fmt_full(r.bundle_time))?;
                 for (c, p) in &r.gone {
                     writeln!(out, "  {c}: resource {p} is not in the code folder")?;
@@ -660,6 +793,20 @@ pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: boo
                 writeln!(out, "  Changed after the bundle, and no concept names them (covers: or resource:):")?;
                 list(out, &r.unowned)?;
             }
+            for (c, sa) in &r.expired {
+                writeln!(out, "  {c}: expired stale_after ({sa})")?;
+            }
+            if want_drift {
+                for d in &r.dep_drift {
+                    writeln!(out, "  {c} ({cd}) cites newer concept(s):", c = d.concept, cd = d.concept_date)?;
+                    for (f, t) in d.newer_deps.iter().take(MAX_SHOWN) {
+                        writeln!(out, "    {t}  {f}")?;
+                    }
+                    if d.newer_deps.len() > MAX_SHOWN {
+                        writeln!(out, "    ... {} more", d.newer_deps.len() - MAX_SHOWN)?;
+                    }
+                }
+            }
             for (c, p) in &r.gone {
                 writeln!(out, "  {c}: resource {p} is not in the code folder")?;
             }
@@ -669,7 +816,10 @@ pub fn run(bundles: &[(PathBuf, String, String)], as_json: bool, check_only: boo
         }
     }
     if check_only && stale > 0 {
-        bail!("{stale} bundle(s) have code newer than their knowledge");
+        if stale == code_stale && with_code > 0 {
+            bail!("{stale} bundle(s) have code newer than their knowledge");
+        }
+        bail!("{stale} bundle(s) are stale");
     }
     Ok(())
 }

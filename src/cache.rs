@@ -367,6 +367,14 @@ fn encode_doc_meta(w: &mut Writer, d: &Doc, near: &[usize]) {
     w.str(&d.meta.superseded_by);
     w.str(&d.meta.stale_after);
     w.str(&d.meta.date);
+    w.u8(d.meta.trust_tier.to_u8());
+    w.u8(u8::from(d.meta.stale_verification));
+    w.str(&d.meta.generated_at);
+    w.u32(d.meta.epistemic.len() as u32);
+    for (k, t) in &d.meta.epistemic {
+        w.u8(k.to_u8());
+        w.str(t);
+    }
     w.strs(&d.meta.tags);
     w.strs(&d.meta.keywords);
     w.strs(&d.meta.aliases);
@@ -397,6 +405,18 @@ fn decode_doc_meta(bytes: &[u8]) -> Option<CachedDocMeta> {
     let superseded_by = r.string()?;
     let stale_after = r.string()?;
     let date = r.string()?;
+    let trust_tier = crate::bundle::TrustTier::from_u8(r.u8()?);
+    let stale_verification = r.u8()? != 0;
+    let generated_at = r.string()?;
+    let ep_len = r.u32()? as usize;
+    let mut epistemic = Vec::with_capacity(ep_len.min(4096));
+    for _ in 0..ep_len {
+        let k_raw = r.u8()?;
+        let t = r.string()?;
+        if let Some(k) = crate::bundle::EpistemicKind::from_u8(k_raw) {
+            epistemic.push((k, t));
+        }
+    }
     let tags = r.strings()?;
     let keywords = r.strings()?;
     let aliases = r.strings()?;
@@ -435,6 +455,11 @@ fn decode_doc_meta(bytes: &[u8]) -> Option<CachedDocMeta> {
             date,
             // Not cached: only `okf index` reads it, from a fresh parse.
             time: String::new(),
+            trust_tier,
+            stale_verification,
+            generated_at,
+            epistemic,
+            source_refs: Vec::new(),
         },
         links,
         near,
@@ -2062,6 +2087,14 @@ impl LoadedCache {
                     docs_buf.str(&dm.meta.superseded_by);
                     docs_buf.str(&dm.meta.stale_after);
                     docs_buf.str(&dm.meta.date);
+                    docs_buf.u8(dm.meta.trust_tier.to_u8());
+                    docs_buf.u8(u8::from(dm.meta.stale_verification));
+                    docs_buf.str(&dm.meta.generated_at);
+                    docs_buf.u32(dm.meta.epistemic.len() as u32);
+                    for (k, t) in &dm.meta.epistemic {
+                        docs_buf.u8(k.to_u8());
+                        docs_buf.str(t);
+                    }
                     docs_buf.strs(&dm.meta.tags);
                     docs_buf.strs(&dm.meta.keywords);
                     docs_buf.strs(&dm.meta.aliases);

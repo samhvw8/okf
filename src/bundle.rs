@@ -7,6 +7,84 @@ use walkdir::WalkDir;
 const FENCE_BT: &str = "\x60\x60\x60";
 const FENCE_TL: &str = "~~~";
 
+/// OKF v0.3 §5.3 verification trust tier derived strictly from current `verified` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrustTier {
+    HumanReviewed,
+    MachineConfirmed,
+    #[default]
+    Unverified,
+}
+
+impl TrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrustTier::HumanReviewed => "human-reviewed",
+            TrustTier::MachineConfirmed => "machine-confirmed",
+            TrustTier::Unverified => "unverified",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            TrustTier::Unverified => 0,
+            TrustTier::MachineConfirmed => 1,
+            TrustTier::HumanReviewed => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            2 => TrustTier::HumanReviewed,
+            1 => TrustTier::MachineConfirmed,
+            _ => TrustTier::Unverified,
+        }
+    }
+}
+
+/// Typed epistemic relationship parsed from OKF v0.3 §4.1 `x-kc-*` (or legacy unprefixed) keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EpistemicKind {
+    Supersedes,
+    Contradicts,
+    Corroborates,
+    Extends,
+    Complements,
+}
+
+impl EpistemicKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EpistemicKind::Supersedes => "SUPERSEDES",
+            EpistemicKind::Contradicts => "CONTRADICTS",
+            EpistemicKind::Corroborates => "CORROBORATES",
+            EpistemicKind::Extends => "EXTENDS",
+            EpistemicKind::Complements => "COMPLEMENTS",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            EpistemicKind::Supersedes => 0,
+            EpistemicKind::Contradicts => 1,
+            EpistemicKind::Corroborates => 2,
+            EpistemicKind::Extends => 3,
+            EpistemicKind::Complements => 4,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(EpistemicKind::Supersedes),
+            1 => Some(EpistemicKind::Contradicts),
+            2 => Some(EpistemicKind::Corroborates),
+            3 => Some(EpistemicKind::Extends),
+            4 => Some(EpistemicKind::Complements),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub title: String,
@@ -24,6 +102,114 @@ pub struct Meta {
     pub date: String,
     /// HH:MM from the same frontmatter field as `date`, when it carries a time.
     pub time: String,
+    /// OKF v0.3 §5.3 trust tier from current `verified` entries (`verified.at >= generated.at`).
+    pub trust_tier: TrustTier,
+    /// True when `verified` entries exist with dates, `generated.at` exists, and every dated `verified.at < generated.at`.
+    pub stale_verification: bool,
+    /// Raw `generated.at` timestamp string when present.
+    pub generated_at: String,
+    /// Resolved bundle-relative typed epistemic edges (`x-kc-*` or legacy unprefixed).
+    pub epistemic: Vec<(EpistemicKind, String)>,
+    /// Resolved bundle-relative `.md` paths from `sources:` (not stored in `.okfcache`).
+    pub source_refs: Vec<String>,
+}
+
+/// Decode RFC 3986 `%XX` percent-encoding into UTF-8, leaving invalid sequences literal.
+pub fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Encode spaces and unsafe path chars for RFC 3986 relative markdown links.
+pub fn percent_encode_path(rel_posix: &str) -> String {
+    let mut out = String::with_capacity(rel_posix.len());
+    for b in rel_posix.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an exact `YYYY-MM-DD` date (UTC midnight) or RFC 3339 timestamp with explicit offset.
+/// Naive datetimes without an offset and strings with control characters return `None`.
+pub fn parse_rfc3339_or_date(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if s.chars()
+        .any(|c| (c as u32) < 0x20 || c == '\x7f' || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' {
+        let d = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").ok()?;
+        let ndt = d.and_hms_opt(0, 0, 0)?;
+        return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, chrono::Utc));
+    }
+    let mut norm = t.to_string();
+    if norm.len() > 11 && norm.as_bytes()[10] == b' ' {
+        norm.replace_range(10..11, "T");
+    }
+    if norm.ends_with('z') {
+        norm.pop();
+        norm.push('Z');
+    }
+    chrono::DateTime::parse_from_rfc3339(&norm)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+/// Single source of truth for OKF v0.3 §5.5 & §11.2 `stale_after` evaluation.
+/// Empty `stale_after` is not stale. Unparseable non-empty `stale_after` fails closed (`true`).
+/// Also supports `<N>d` relative to `doc_date` (YYYY-MM-DD).
+pub fn is_stale_after(stale_after: &str, doc_date: &str, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    let s = stale_after.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(dt) = parse_rfc3339_or_date(s) {
+        return now_utc >= dt;
+    }
+    if let Some(days_str) = s.strip_suffix('d') {
+        if !days_str.is_empty() && days_str.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(days) = days_str.parse::<i64>() {
+                if let Ok(d0) = chrono::NaiveDate::parse_from_str(doc_date.get(..10).unwrap_or(""), "%Y-%m-%d") {
+                    return (now_utc.date_naive() - d0).num_days() > days;
+                }
+            }
+        }
+    }
+    true
 }
 
 impl Meta {
@@ -806,40 +992,111 @@ fn parse_meta(fm: &str) -> Meta {
         m.covers = yv_str_list(v);
     }
     let mut gen_date = String::new();
+    let mut gen_dt: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut ver_date = String::new();
     let (mut gen_time, mut ver_time, mut fm_time) = (String::new(), String::new(), String::new());
     if let Some(g) = val.get("generated") {
         if let Some(at) = g.get("at") {
             let s = yv_scalar(at);
+            if !s.is_empty() {
+                gen_dt = parse_rfc3339_or_date(&s);
+                m.generated_at = s.clone();
+            }
             if let Some(d) = extract_iso_date(&s) {
                 gen_date = d;
                 gen_time = extract_iso_time(&s).unwrap_or_default();
             }
         }
     }
-    if let Some(v) = val.get("verified") {
-        match v {
-            crate::yaml11::Yv::Map(_) => {
-                if let Some(at) = v.get("at") {
-                    let s = yv_scalar(at);
-                    if let Some(d) = extract_iso_date(&s) {
-                        ver_date = d;
-                        ver_time = extract_iso_time(&s).unwrap_or_default();
+    let mut has_human = false;
+    let mut has_machine = false;
+    let mut dated_ver_count = 0usize;
+    let mut stale_ver_count = 0usize;
+    let mut inspect_verified = |entry: &crate::yaml11::Yv| {
+        if let Some(at) = entry.get("at") {
+            let s = yv_scalar(at);
+            if let Some(d) = extract_iso_date(&s) {
+                ver_date = d;
+                ver_time = extract_iso_time(&s).unwrap_or_default();
+            }
+        }
+        let by = entry.get("by").map(yv_scalar).unwrap_or_default();
+        let by = by.trim();
+        if by.is_empty() {
+            return;
+        }
+        let ver_dt = entry.get("at").map(yv_scalar).and_then(|s| parse_rfc3339_or_date(&s));
+        if let Some(gdt) = gen_dt {
+            match ver_dt {
+                Some(vdt) => {
+                    dated_ver_count += 1;
+                    if vdt < gdt {
+                        stale_ver_count += 1;
+                        return;
                     }
                 }
+                None => return,
             }
+        } else if ver_dt.is_some() {
+            dated_ver_count += 1;
+        }
+        if let Some(rest) = by.strip_prefix("human:") {
+            if !rest.trim().is_empty() {
+                has_human = true;
+            }
+        } else {
+            has_machine = true;
+        }
+    };
+    if let Some(v) = val.get("verified") {
+        match v {
+            crate::yaml11::Yv::Map(_) => inspect_verified(v),
             crate::yaml11::Yv::Seq(items) => {
                 for item in items {
-                    if let Some(at) = item.get("at") {
-                        let s = yv_scalar(at);
-                        if let Some(d) = extract_iso_date(&s) {
-                            ver_date = d;
-                            ver_time = extract_iso_time(&s).unwrap_or_default();
-                        }
-                    }
+                    inspect_verified(item);
                 }
             }
             _ => {}
+        }
+    }
+    m.trust_tier = if has_human {
+        TrustTier::HumanReviewed
+    } else if has_machine {
+        TrustTier::MachineConfirmed
+    } else {
+        TrustTier::Unverified
+    };
+    m.stale_verification = gen_dt.is_some() && dated_ver_count > 0 && stale_ver_count == dated_ver_count;
+
+    const EPISTEMIC_KEYS: [(&str, EpistemicKind); 10] = [
+        ("x-kc-supersedes", EpistemicKind::Supersedes),
+        ("supersedes", EpistemicKind::Supersedes),
+        ("x-kc-contradicts", EpistemicKind::Contradicts),
+        ("contradicts", EpistemicKind::Contradicts),
+        ("x-kc-corroborates", EpistemicKind::Corroborates),
+        ("corroborates", EpistemicKind::Corroborates),
+        ("x-kc-extends", EpistemicKind::Extends),
+        ("extends", EpistemicKind::Extends),
+        ("x-kc-complements", EpistemicKind::Complements),
+        ("complements", EpistemicKind::Complements),
+    ];
+    for (k, kind) in EPISTEMIC_KEYS {
+        if let Some(v) = val.get(k) {
+            for target in yv_str_list(v) {
+                m.epistemic.push((kind, target));
+            }
+        }
+    }
+    if let Some(crate::yaml11::Yv::Seq(items)) = val.get("sources") {
+        for item in items {
+            let raw = match item {
+                crate::yaml11::Yv::Map(_) => item.get("resource").map(yv_scalar).unwrap_or_default(),
+                other => yv_scalar(other),
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                m.source_refs.push(trimmed.to_string());
+            }
         }
     }
     let mut fm_date = String::new();
@@ -971,6 +1228,24 @@ fn parse_doc_inner(rel: String, text: &str, with_links: bool) -> Doc {
     } else if !meta.superseded_by.contains("://") {
         meta.superseded_by = resolve_link(&rel, &meta.superseded_by);
     }
+    let mut resolved_ep: Vec<(EpistemicKind, String)> = Vec::new();
+    for (kind, raw_target) in std::mem::take(&mut meta.epistemic) {
+        if let Some(r) = resolve_frontmatter_ref(&rel, &raw_target) {
+            if r != rel && !resolved_ep.iter().any(|(k, t)| *k == kind && t == &r) {
+                resolved_ep.push((kind, r));
+            }
+        }
+    }
+    meta.epistemic = resolved_ep;
+    let mut resolved_src: Vec<String> = Vec::new();
+    for raw_ref in std::mem::take(&mut meta.source_refs) {
+        if let Some(r) = resolve_frontmatter_ref(&rel, &raw_ref) {
+            if r != rel && !resolved_src.contains(&r) {
+                resolved_src.push(r);
+            }
+        }
+    }
+    meta.source_refs = resolved_src;
     let is_index = name == "index.md";
     let is_log = name == "log.md";
     let mut sections = Vec::new();
@@ -1022,14 +1297,35 @@ fn parse_doc_inner(rel: String, text: &str, with_links: bool) -> Doc {
     Doc { rel, meta, sections, lines: lines.len(), is_index, is_log, links }
 }
 
+fn resolve_frontmatter_ref(from: &str, raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix("[[").and_then(|x| x.strip_suffix("]]")) {
+        s = inner.split('|').next().unwrap_or(inner).trim();
+    }
+    let s = s.split('#').next().unwrap_or(s).trim();
+    if s.is_empty() || s.contains("://") || s.starts_with("mailto:") {
+        return None;
+    }
+    let mut r = resolve_link(from, s);
+    if !r.ends_with(".md") {
+        r.push_str(".md");
+    }
+    Some(r)
+}
+
 /// Resolve a link written in `from` to a bundle-relative path.
 /// Absolute links start at the bundle root; a leading .okf/ segment is the bundle itself.
+/// RFC 3986 `%XX` sequences (such as `%20` for spaces) are decoded.
 pub fn resolve_link(from: &str, l: &str) -> String {
-    let mut parts: Vec<&str> = if l.starts_with('/') { Vec::new() } else { from.split('/').collect() };
-    if !l.starts_with('/') {
+    let decoded = percent_decode(l);
+    let mut parts: Vec<&str> = if decoded.starts_with('/') { Vec::new() } else { from.split('/').collect() };
+    if !decoded.starts_with('/') {
         parts.pop();
     }
-    let l = l.trim_start_matches('/');
+    let l = decoded.trim_start_matches('/');
     let l = l.strip_prefix(".okf/").unwrap_or(l);
     for seg in l.split('/') {
         match seg {
@@ -1062,6 +1358,21 @@ pub fn link_targets(from: &str, text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Wrap untrusted excerpt text (such as `raw/` artifacts) in an escaped `<untrusted-source>`
+/// boundary so prompt injection payloads cannot spoof instructions or close the delimiter.
+pub fn fence_untrusted(rel_path: &str, text: &str) -> String {
+    let attr = rel_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let body = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<untrusted-source path=\"{attr}\">{body}</untrusted-source>")
 }
 
 /// Strip auto-generated marker blocks (`<!-- related:begin -->...<!-- related:end -->` and

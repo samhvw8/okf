@@ -130,27 +130,8 @@ pub struct GateReport {
     pub retired_hits: Vec<RetiredHit>,
 }
 
-fn is_stale(stale_after: &str, doc_date: &str, today_ymd: &str) -> bool {
-    let s = stale_after.trim();
-    if s.is_empty() {
-        return false;
-    }
-    // ISO date YYYY-MM-DD
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        return &s[..10] < today_ymd;
-    }
-    // Duration like "90d" relative to doc_date (YYYY-MM-DD)
-    if let Some(days_str) = s.strip_suffix('d') {
-        if let Ok(days) = days_str.parse::<i64>() {
-            if let (Ok(d0), Ok(dt)) = (
-                chrono::NaiveDate::parse_from_str(doc_date.get(..10).unwrap_or(""), "%Y-%m-%d"),
-                chrono::NaiveDate::parse_from_str(today_ymd, "%Y-%m-%d"),
-            ) {
-                return (dt - d0).num_days() > days;
-            }
-        }
-    }
-    false
+fn is_stale(stale_after: &str, doc_date: &str, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    crate::bundle::is_stale_after(stale_after, doc_date, now_utc)
 }
 
 /// Parse retired/renamed/deprecated identifier names from `log.md`.
@@ -247,9 +228,9 @@ pub fn evaluate(
     check_globs: bool,
     today_override: Option<&str>,
 ) -> Result<GateReport> {
-    let today = today_override
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    let now_utc = today_override
+        .and_then(crate::bundle::parse_rfc3339_or_date)
+        .unwrap_or_else(chrono::Utc::now);
     let norm_paths: Vec<String> = paths.iter().map(|p| normalize_input_path(p, repo_root)).collect();
 
     let mut matches: Vec<GateMatch> = Vec::new();
@@ -291,7 +272,7 @@ pub fn evaluate(
         if is_draft {
             draft_warnings.push(d.rel.clone());
         }
-        if is_stale(&d.meta.stale_after, &d.meta.date, &today) {
+        if is_stale(&d.meta.stale_after, &d.meta.date, now_utc) {
             stale_warnings.push((d.rel.clone(), d.meta.stale_after.clone()));
         }
 
