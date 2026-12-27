@@ -5,12 +5,23 @@ A fast Rust CLI tool for [OKF](https://github.com/open-knowledge-format/open-kno
 ```bash
 okf wake                      # the bundle map, in a fixed budget
 okf find oauth token revoke   # ranked sections
+okf find "events_daily_batch" --expand           # 1-hop epistemic expansion: promote active replacements, surface SUPERSEDES/CONTRADICTS alerts
+okf find "OAuth Token Rotation" --check-duplicate # check before creating a concept: exists, probable, or unknown
 okf show auth/oauth.md#endpoints
 okf index                     # add concepts missing from each folder's index.md (never a second copy of a hand list)
 okf index --adopt             # take over a hand-written index: generate the list inside <!-- okf:index --> markers
 okf index --check             # exit 1 if any concept is missing from its index
 okf changed --since 8h        # files and sections that changed, in every bundle searched here
 okf stale                     # code added, changed or deleted after the knowledge that describes it (follows .gitignore)
+okf stale --drift             # also check OKF v0.3 stale_after expiration and concepts citing newer concepts
+okf graph --mentions          # PageRank hubs, trust tiers, orphans, wanted pages, broken supersessions, unlinked mentions
+okf graph --html graph.html   # export a zero-CDN single-file 2D graph explorer (no server)
+okf verify design/ranking.md --by human:sam      # stamp a current OKF v0.3 verified entry
+okf correct --fact "timeout" --old "30s" --new "10s" --source concepts/timeout.md  # preview tri-state fact sweep; --apply writes with SHA-256 CAS
+okf dedup --out dup.json      # scan duplicate concept pairs into a reviewable SHA-256 CAS manifest (--apply merges approved pairs)
+okf sanitize --strict         # pre-publish DLP, secret, workstation-path, and air-gap link scan (exit 1 on violations)
+okf merge-driver --setup-hint # print .gitattributes and git config lines for OKF-aware log.md/index.md merges
+okf validate .okf --portable-links --strict   # convert unambiguous [[wikilinks]] to RFC 3986 .md links, then validate
 okf log tail                  # newest log entries
 okf log add --type Fix "..."  # an entry at the top of today, stamped with the local HH:MM
 okf log --none "refactor"     # satisfy stop hook without touching log.md
@@ -114,9 +125,20 @@ After that, the skill gives your agent these commands:
 | `/okf update` | Updates the binary, then the installed files |
 | `/okf config` | Sets which bundles okf searches (`okf.config.toml`) |
 | `/okf init` | Starts a bundle in this repo |
+| `/okf query` | Searches with `--expand` and `--fence-untrusted`, and writes reusable 3+-note syntheses into `synthesis/` |
+| `/okf distill` | Captures verified session decisions and facts into the bundle with dedup and dry-run correction checks |
+| `/okf ingest` | Compiles external sources into `raw/`, `sources/`, and cross-linked concepts in two passes |
 | `/okf stale` | Finds code that changed after its knowledge, and updates the concepts |
 | `/okf changed 8h` | Reports what changed in the bundles |
 | `/okf validate` | Checks the bundle and fixes what it reports |
+| `/okf lint` | Runs read-only validate, graph, stale `--drift`, dedup scan, and 4-signal synthesis gap checks before approved repairs |
+| `/okf graph` | Audits PageRank hubs, trust tiers, orphans, wanted pages, broken supersessions, and unlinked mentions (or exports offline HTML) |
+| `/okf verify <path>` | Stamps an OKF v0.3 `verified` entry onto a concept after review |
+| `/okf correct` | Previews and applies a tri-state fact sweep (updates source, links restatements, preserves history) |
+| `/okf dedup` | Scans duplicate pairs into a SHA-256 CAS manifest and merges only approved pairs |
+| `/okf sanitize` | Checks the bundle for leaked secrets, workstation paths, and escaping/private links before publishing |
+| `/okf share`, `/okf pull` | Exports sanitized audience docs without mutating the bundle, or pulls allowlisted external docs as untrusted data |
+| `/okf wikiskill` | Runs the wiki-backed skill improvement loop with Asymmetric Rollback (`skills/wikiskill/`) |
 
 ## Skill and hooks for your agent
 
@@ -153,7 +175,7 @@ The hooks run the `okf` command, so it must be on `PATH`. To keep the search cac
 export OKF_CACHE_DIR=~/.cache/okf   # otherwise okf writes <bundle>/.okfcache/
 ```
 
-The skill (`skills/okf/`, about 1 KB of `SKILL.md`) points agents at `okf guide`, `okf spec` and `okf validate`, and holds the `templates/` that `okf init` reads (`OKF_TEMPLATES=<the skill folder>/templates`). To wire a harness by hand, copy the commands from `hooks/hooks.json`.
+The skill (`skills/okf/`, under 2 KB of `SKILL.md`) points agents at `okf guide`, `okf spec`, `okf validate`, on-demand playbooks under `skills/okf/reference/workflows/`, and the `templates/` that `okf init` reads (`OKF_TEMPLATES=<the skill folder>/templates`). A standalone `skills/wikiskill/` skill provides the wiki-backed skill improvement loop (`SKILL.md` plus `references/rollback-protocol.md`). To wire a harness by hand, copy the commands from `hooks/hooks.json`.
 
 ## Search scope
 
@@ -177,6 +199,14 @@ Two files to copy and edit: [`examples/okf.config.user.toml`](examples/okf.confi
 
 A project file can name only paths inside its own folder, so a cloned repo cannot pull your private bundles into a session. `okf config` prints the bundles searched in the current folder, the reason for each, and any error (exit 1); `okf config init` previews and generates a config from detected child bundles or monorepo markers. With a config file, even an empty one, there is no 4-level scan: the set is only what the files give. A broken project file narrows the search to the own bundle until it is fixed. `symlink_guard` is on with no file too, and only the user file can turn it off.
 
+## Graph, trust, and fact sweeps
+
+- **Opt-in epistemic search and duplicate checks:** `okf find --expand` walks 1-hop `superseded_by` and OKF v0.3 `x-kc-*` edges (`SUPERSEDES`, `CONTRADICTS`, `CORROBORATES`, `EXTENDS`, `COMPLEMENTS`), promoting active replacements above deprecated traps and printing `Epistemic alerts:`. Default `okf find`, `okf batch`, and `okf hook prompt` ranking stay unchanged. `okf find --check-duplicate` checks a candidate title before authoring and reports `create_safety` as `exists`, `probable`, or `unknown`.
+- **Bundle graph audit and offline HTML:** `okf graph` reports PageRank hubs, trust-tier counts, orphans, wanted pages, and broken supersession chains. Pass `--mentions` to scan prose for unlinked concept names (skipping frontmatter, code fences, headings, inline code, links, and URLs), `--json` for machine output, or `--html <file>` to write a zero-CDN single-file 2D canvas graph explorer with no server.
+- **OKF v0.3 staleness, trust tiers, and `%20` links:** `stale_after` uses one shared helper that fails closed on unparseable values across `okf find` (`[stale]`), `okf gate`, and `okf stale` (including standalone bundles with no code folder). `okf stale --drift` adds concepts citing newer concepts in the same bundle. `okf verify` stamps a current `verified` entry (default `human:$USER`), and RFC 3986 `%20`-encoded relative Markdown links resolve across `find`, `links`, `graph`, and `validate`.
+- **Safe tri-state fact sweeps:** `okf correct` runs as a dry run with unified diffs by default. With `--apply`, it verifies SHA-256 hashes before writing, replaces the claim in `--source` while bumping `generated.at` (flagging older `verified` entries as stale), turns living restatements into relative links, leaves historical notes (`log.md`, `results/`, `sources/`, deprecated concepts) untouched, and appends one `log.md` entry.
+- **Duplicate merge, DLP scan, git merge driver, and wikilinks:** `okf dedup` runs two-phase SHA-256 CAS merges (`--out` manifest with `approved: false`, then `--apply`, optional `--deprecate`). `okf sanitize` scans raw and shadow-normalized text (zero-width, bidi, HTML comments stripped) for redacted secrets, local home paths, and escaping or `raw/` links (`--strict` adds broken `.md` links). `okf merge-driver` unions concurrent `log.md` and `index.md` edits without conflicts. `okf find` and `okf hook prompt` auto-fence `raw/` snippets in escaped `<untrusted-source>` tags (`--fence-untrusted` fences all hits). `okf validate --portable-links` rewrites unambiguous `[[wikilinks]]` to `%20`-encoded relative `.md` links. `okf install` also supports `agents` (`~/.agents/skills/okf`) and `gemini` (`gemini-extension.json`).
+
 ## Using as a Rust library
 
 Add `okf` without the CLI binary (`clap`, `mimalloc`, `ignore`) using `default-features = false`:
@@ -194,6 +224,8 @@ use okf::search::rrf_fuse;
 let cache = LoadedCache::open_or_build(Path::new(".okf"), LoadOpts { ignore: true, count_ignored: false }, false)?;
 let (hits, _approx) = cache.search_files_fuzzy("positive feedback trap", 10);
 ```
+
+The library crate also exports `expand_hits_epistemic`, `check_duplicate`, `graph::audit`, `bundle::is_stale_after`, `TrustTier`, and `EpistemicKind`.
 
 See [`.okf/decisions/2026-12-12-public-rust-library.md`](.okf/decisions/2026-12-12-public-rust-library.md).
 

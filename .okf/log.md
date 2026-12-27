@@ -2,6 +2,16 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-27
+* 07:01 **Release**: Release v0.6.0: graph audit, epistemic expansion, verify/correct/dedup/sanitize/merge-driver, portable links, and 10 adapted skills
+* 00:05 **Fix**: Fix okf index (--bundle, raw/ skip, %20 links), okf correct explicit backticks, and skill playbook drifts from E2E tests
+
+## 2026-12-26
+* 23:54 **Feature**: Adapt all 10 knowledge-compiler skills into skills/okf/reference/workflows/ playbooks and standalone skills/wikiskill/
+* 17:12 **Fix**: Bypass output pagination for graph/verify/correct --json so large bundles emit valid JSON
+* 16:41 **Feature**: Added Tier-1 knowledge-compiler ports: okf dedup (two-phase SHA-256 CAS merge), okf sanitize (shadow-normalized DLP/air-gap scan), okf merge-driver (log.md/index.md 3-way union), raw/ untrusted-source fencing (--fence-untrusted), cross-agent okf install (agents, gemini) + gemini-extension.json, and okf validate --portable-links
+* 12:56 **Feature**: Adopted knowledge-compiler v1.4.6 lessons: RFC 3986 %20 link decoding, OKF v0.3 trust tiers and fail-closed stale_after (plus standalone okf stale and --drift), opt-in okf find --expand and --check-duplicate, okf graph (--mentions, --json, offline --html), okf verify, okf correct dry-run/CAS tri-state sweep, and code-fence-safe log::add_entry; zero new crates, zero daemons, default ranking unchanged
+
 ## 2026-12-12
 * 20:18 **Creation**: Expose okf as a public Rust library crate (okf::search, okf::cache, okf::bundle, okf::yaml11, okf::validate)
 
