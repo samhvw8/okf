@@ -6,7 +6,7 @@ set -eu
 tag=$1; target=${2:-}; os=${3:-}; arch=${4:-}
 mkdir -p dist
 if [ "$os" = skill ]; then
-  tar -czf "dist/okf-skill-$tag.tar.gz" skills/okf LICENSE NOTICE
+  tar -czf "dist/okf-skill-$tag.tar.gz" skills/okf skills/wikiskill LICENSE NOTICE
   exit 0
 fi
 stage=$(mktemp -d)

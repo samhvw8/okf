@@ -175,3 +175,15 @@ The starter files are plain files in a templates folder, read at run time. `okf 
 Non-zero if any error is present, or if warnings exceed the gate: `--strict` allows none, `--max-warnings N` allows N, the default allows any. Add `--json` for machine-readable output (useful in CI).
 
 - `okf init`: refuses a directory that has `.md` files, unless `--force` is given.
+
+## Graph, verification, and fact sweeps
+
+- Before creating a new concept, run `okf find "<title>" --check-duplicate` to avoid duplicates (`exists`, `probable`, `unknown`).
+- Use `okf find "<query>" --expand` when checking whether a concept is superseded or contradicted (`SUPERSEDES` / `CONTRADICTS` alerts).
+- Use `okf graph [--mentions] [--html graph.html]` to inspect orphans, wanted pages, broken supersessions, trust tiers, and unlinked prose mentions.
+- Use `okf stale --drift` to catch expired `stale_after` deadlines (including standalone bundles) and concepts citing newer dependencies.
+- After human review of a concept, run `okf verify <path> --by human:<id>`.
+- When replacing an outdated fact across living notes, preview with `okf correct --fact <name> --old <old> --new <new> --source <authoritative>` and apply only after checking the diff (`--apply`). Historical notes (`log.md`, `results/`, `sources/`, deprecated concepts) stay untouched, and `generated.at` advances on the authoritative note to flag stale verifications.
+- To merge existing duplicate concepts, run `okf dedup --out manifest.json`, set `approved: true` only on intended pairs, and run `okf dedup --apply manifest.json [--deprecate]`.
+- Before publishing or sharing a bundle, run `okf sanitize --strict` to catch redacted secrets, workstation paths, escaping links, and broken internal links.
+- Use `okf merge-driver --setup-hint` to configure conflict-free 3-way merges for `log.md` and `index.md`, and `okf validate <bundle> --portable-links --strict` to migrate unambiguous `[[wikilinks]]` to RFC 3986 relative Markdown links.

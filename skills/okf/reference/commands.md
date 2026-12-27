@@ -9,9 +9,20 @@ What to do when the user types `/okf <word>`. Each row starts with a command of 
 | `/okf update` | Follow "Update" below. |
 | `/okf config` | Run `okf config` and follow [search-scope.md](search-scope.md) (or `okf config init` for a monorepo/workspace). |
 | `/okf init [dir]` | `okf init <dir> --title "<project name>"` (default dir: `.okf` at the repo root). Then `okf guide produce`. If the folder is a monorepo or workspace (child `.okf/` folders or markers like `packages/`, `apps/`, `pnpm-workspace.yaml`, Cargo `[workspace]`, `go.work`, `turbo.json`, `nx.json`) and has no `okf.config.toml`, run `okf config init` to preview, confirm with the user, and apply with `okf config init --yes`. |
+| `/okf query [question]` | Follow [workflows/query.md](workflows/query.md): ranked lookup, `--expand`, `--fence-untrusted`, and optional `synthesis/` writeback for 3+-note answers. |
+| `/okf distill` | Follow [workflows/distill.md](workflows/distill.md): 5-stage session distillation with `--check-duplicate`, dry-run `okf correct`, no agent `verified:`, and read-only validate. |
+| `/okf ingest [source]` | Follow [workflows/ingest.md](workflows/ingest.md): two-pass compilation into `raw/`, `sources/`, and concepts with untrusted-data framing. |
 | `/okf stale` | Follow "Stale" below. |
 | `/okf changed [time]` | `okf changed --since <time>` (default `24h`; `8h`, `2d`, `yesterday`, a date). Report the overview line and what matters to the task. |
 | `/okf validate [bundle]` | `okf validate <bundle> --strict`. Fix every error and warning, then run it again. |
+| `/okf lint [bundle]` | Follow [workflows/lint.md](workflows/lint.md): read-only validate, graph, stale `--drift`, dedup scan, and 4-signal synthesis gap check before any approved repair. |
+| `/okf graph [flags]` | Follow [workflows/graph.md](workflows/graph.md): `okf graph [--mentions] [--json] [--html FILE]` audits PageRank hubs, trust tiers, orphans, wanted pages, broken supersessions, and unlinked prose mentions. |
+| `/okf verify <path>` | `okf verify <path> [--by human:<id>]` stamps an OKF v0.3 `verified` entry onto a concept after human review. |
+| `/okf correct ...` | Follow [workflows/correct.md](workflows/correct.md): dry-run `okf correct --fact F --old OLD --new NEW --source PATH` preview first; pass `--apply` only after user approval. |
+| `/okf dedup` | Follow [workflows/lint.md](workflows/lint.md): `okf dedup --out manifest.json` scans duplicate pairs (`approved: false`); after review, `okf dedup --apply manifest.json [--deprecate]` merges only approved pairs. |
+| `/okf sanitize` | `okf sanitize [--strict]` checks for leaked secrets (redacted), local home paths, and escaping/`raw/` links before sharing or pushing. |
+| `/okf share`, `/okf pull` | Follow [workflows/share-pull.md](workflows/share-pull.md): zero-mutation share behind `okf sanitize --strict`, and allowlisted pull with untrusted-data framing. |
+| `/okf wikiskill [skill]` | Follow [workflows/wikiskill.md](workflows/wikiskill.md) *(or the standalone `wikiskill` skill)*: redacted trace diagnosis, pattern dossier, isolated candidate, Asymmetric Rollback ledger. |
 | `/okf produce`, `maintain`, `consume` | `okf guide <that word>`, then do what it says for the path the user gave. |
 
 ## Setup
