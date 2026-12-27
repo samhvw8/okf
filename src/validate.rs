@@ -7,7 +7,7 @@ use crate::yaml11::{self, LoadError, Yv};
 use anyhow::{Result, anyhow};
 use chrono::{NaiveDate, NaiveTime};
 use regex::{Captures, Regex};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -548,6 +548,10 @@ fn check_path_field(
     if bare.is_empty() {
         return;
     }
+    #[cfg(not(feature = "python-parity"))]
+    let decoded = crate::bundle::percent_decode(bare);
+    #[cfg(not(feature = "python-parity"))]
+    let bare = decoded.as_str();
     if bare.starts_with('/') {
         let candidate = lexical(&bundle_abs.join(bare.trim_start_matches('/')));
         if candidate.starts_with(bundle_abs) && !candidate.exists() {
@@ -942,6 +946,13 @@ fn check_links(bundle_abs: &Path, files: &[(PathBuf, String)], r: &mut Report) {
                 }
             };
             if !existing.contains(&resolved) {
+                #[cfg(not(feature = "python-parity"))]
+                {
+                    let decoded = crate::bundle::percent_decode(&resolved);
+                    if existing.contains(&decoded) {
+                        continue;
+                    }
+                }
                 let on_disk = if t.starts_with('/') {
                     bundle_abs.join(t.trim_start_matches('/'))
                 } else {
@@ -949,6 +960,18 @@ fn check_links(bundle_abs: &Path, files: &[(PathBuf, String)], r: &mut Report) {
                 };
                 if on_disk.starts_with(bundle_abs) && on_disk.is_file() {
                     continue;
+                }
+                #[cfg(not(feature = "python-parity"))]
+                {
+                    let decoded_t = crate::bundle::percent_decode(t);
+                    let on_disk_dec = if decoded_t.starts_with('/') {
+                        bundle_abs.join(decoded_t.trim_start_matches('/'))
+                    } else {
+                        resolve_path_py(&dir_abs, &decoded_t)
+                    };
+                    if on_disk_dec.starts_with(bundle_abs) && on_disk_dec.is_file() {
+                        continue;
+                    }
                 }
                 r.warn(rel, &format!("cross-link target not found: `{}` (tolerated under §6.1)", target));
             }
@@ -1294,7 +1317,245 @@ pub struct Opts {
     pub migrate: bool,
     pub fix_log_order: bool,
     pub fix_timelines: bool,
+    pub portable_links: bool,
     pub json: bool,
+}
+
+fn rel_encoded_link(from_rel: &str, to_rel: &str) -> String {
+    let from_dir: Vec<&str> = match from_rel.rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').filter(|s| !s.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    let to_parts: Vec<&str> = to_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0;
+    while common < from_dir.len() && common < to_parts.len() && from_dir[common] == to_parts[common] {
+        common += 1;
+    }
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for _ in common..from_dir.len() {
+        rel_parts.push("..");
+    }
+    rel_parts.extend_from_slice(&to_parts[common..]);
+    crate::bundle::percent_encode_path(&rel_parts.join("/"))
+}
+
+/// Convert unambiguous Obsidian `[[target#anchor|label]]` wikilinks in living `.md` files to
+/// portable RFC 3986 `%20`-encoded relative Markdown links. Skips fenced code, inline code,
+/// `![[embed]]` transclusions, frontmatter, and reserved `index.md`/`log.md` files.
+fn fix_portable_links(bundle: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let bundle_abs = fs::canonicalize(bundle)?;
+    let files = md_files(bundle)?;
+    let mut by_rel_noext: HashMap<String, String> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_title: HashMap<String, Vec<String>> = HashMap::new();
+    let mut title_of: HashMap<String, String> = HashMap::new();
+
+    for (path, rel) in &files {
+        let leaf = rel.rsplit('/').next().unwrap_or(rel);
+        if leaf.eq_ignore_ascii_case("index.md") || leaf.eq_ignore_ascii_case("log.md") {
+            continue;
+        }
+        let noext = rel.trim_end_matches(".md");
+        by_rel_noext.insert(noext.to_lowercase(), rel.clone());
+        let stem = leaf.trim_end_matches(".md");
+        by_stem.entry(stem.to_lowercase()).or_default().push(rel.clone());
+        if let Ok(text) = fs::read_to_string(path) {
+            let doc = crate::bundle::parse_doc_no_links(rel.clone(), &text);
+            if !doc.meta.title.trim().is_empty() {
+                title_of.insert(rel.clone(), doc.meta.title.clone());
+                by_title.entry(doc.meta.title.trim().to_lowercase()).or_default().push(rel.clone());
+            } else {
+                title_of.insert(rel.clone(), stem.to_string());
+            }
+        } else {
+            title_of.insert(rel.clone(), stem.to_string());
+        }
+    }
+
+    let mut rewritten = Vec::new();
+    let mut skipped = Vec::new();
+
+    for (path, rel) in files {
+        let leaf = rel.rsplit('/').next().unwrap_or(&rel);
+        if leaf.eq_ignore_ascii_case("index.md") || leaf.eq_ignore_ascii_case("log.md") {
+            continue;
+        }
+        if escapes_bundle(&path, &bundle_abs) {
+            skipped.push(format!("{rel}: symlink points outside bundle"));
+            continue;
+        }
+        let Ok(raw_text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !raw_text.contains("[[") {
+            continue;
+        }
+        let (bom, rest) = match raw_text.strip_prefix('\u{feff}') {
+            Some(r) => ("\u{feff}", r),
+            None => ("", raw_text.as_str()),
+        };
+        let (_, body) = split_frontmatter(rest);
+        let prefix_len = raw_text.len().saturating_sub(body.len());
+        let mut new_body = String::with_capacity(body.len());
+        let mut file_changed = false;
+        let mut fence: Option<(char, usize)> = None;
+
+        for chunk in body.split_inclusive('\n') {
+            let (line, nl) = match chunk.strip_suffix("\r\n") {
+                Some(l) => (l, "\r\n"),
+                None => match chunk.strip_suffix('\n') {
+                    Some(l) => (l, "\n"),
+                    None => (chunk, ""),
+                },
+            };
+            let t = line.trim_start();
+            if let Some((fc, flen)) = fence {
+                let run = t.bytes().take_while(|&b| b == fc as u8).count();
+                if run >= flen && t[run..].trim().is_empty() {
+                    fence = None;
+                }
+                new_body.push_str(chunk);
+                continue;
+            }
+            if t.starts_with("```") {
+                let run = t.bytes().take_while(|&b| b == b'`').count();
+                if !t[run..].contains('`') {
+                    fence = Some(('`', run));
+                    new_body.push_str(chunk);
+                    continue;
+                }
+            } else if t.starts_with("~~~") {
+                fence = Some(('~', t.bytes().take_while(|&b| b == b'~').count()));
+                new_body.push_str(chunk);
+                continue;
+            }
+            if !line.contains("[[") {
+                new_body.push_str(chunk);
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let n = bytes.len();
+            let mut protected = vec![false; n];
+            let mut i = 0;
+            while i < n {
+                if bytes[i] == b'`' {
+                    let mut ticks = 0;
+                    while i + ticks < n && bytes[i + ticks] == b'`' {
+                        ticks += 1;
+                    }
+                    let start = i;
+                    let mut j = i + ticks;
+                    let mut closed = false;
+                    while j + ticks <= n {
+                        if bytes[j..j + ticks].iter().all(|&b| b == b'`')
+                            && (j + ticks == n || bytes[j + ticks] != b'`')
+                        {
+                            for p in &mut protected[start..j + ticks] {
+                                *p = true;
+                            }
+                            i = j + ticks;
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        i += ticks;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let mut line_out = String::with_capacity(line.len());
+            let mut pos = 0usize;
+            while pos < n {
+                let Some(off) = line[pos..].find("[[") else {
+                    line_out.push_str(&line[pos..]);
+                    break;
+                };
+                let start = pos + off;
+                let is_embed = start > 0 && bytes[start - 1] == b'!';
+                if protected[start] || is_embed {
+                    line_out.push_str(&line[pos..start + 2]);
+                    pos = start + 2;
+                    continue;
+                }
+                let Some(end_off) = line[start + 2..].find("]]") else {
+                    line_out.push_str(&line[pos..]);
+                    break;
+                };
+                let end = start + 2 + end_off + 2;
+                let inner = &line[start + 2..start + 2 + end_off];
+                let (target_part, label_opt) = match inner.split_once('|') {
+                    Some((tp, lp)) => (tp.trim(), Some(lp.trim())),
+                    None => (inner.trim(), None),
+                };
+                let (raw_tgt, anchor_opt) = match target_part.split_once('#') {
+                    Some((rt, anc)) => (rt.trim(), Some(anc.trim())),
+                    None => (target_part, None),
+                };
+                if raw_tgt.is_empty() || raw_tgt.contains('\n') {
+                    line_out.push_str(&line[pos..end]);
+                    pos = end;
+                    continue;
+                }
+                let lookup_key = raw_tgt.trim_start_matches('/').trim_end_matches(".md").to_lowercase();
+                let resolved = if let Some(exact) = by_rel_noext.get(&lookup_key) {
+                    Some(exact.as_str())
+                } else if let Some(cands) = by_stem.get(&lookup_key) {
+                    if cands.len() == 1 {
+                        Some(cands[0].as_str())
+                    } else {
+                        skipped.push(format!("{rel}: ambiguous wikilink [[{inner}]]"));
+                        None
+                    }
+                } else if let Some(cands) = by_title.get(&lookup_key) {
+                    if cands.len() == 1 {
+                        Some(cands[0].as_str())
+                    } else {
+                        skipped.push(format!("{rel}: ambiguous wikilink [[{inner}]]"));
+                        None
+                    }
+                } else {
+                    skipped.push(format!("{rel}: unresolved wikilink [[{inner}]]"));
+                    None
+                };
+                if let Some(target_rel) = resolved {
+                    let mut href = rel_encoded_link(&rel, target_rel);
+                    if let Some(anc) = anchor_opt.filter(|a| !a.is_empty()) {
+                        href.push('#');
+                        href.push_str(&crate::bundle::slugify(anc));
+                    }
+                    let label = label_opt
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| title_of.get(target_rel).cloned())
+                        .unwrap_or_else(|| raw_tgt.to_string());
+                    line_out.push_str(&line[pos..start]);
+                    line_out.push_str(&format!("[{label}]({href})"));
+                    file_changed = true;
+                } else {
+                    line_out.push_str(&line[pos..end]);
+                }
+                pos = end;
+            }
+            new_body.push_str(&line_out);
+            new_body.push_str(nl);
+        }
+
+        if file_changed {
+            let _ = bom;
+            let updated = format!("{}{new_body}", &raw_text[..prefix_len]);
+            let tmp = path.with_extension("md.okf-portable.tmp");
+            fs::write(&tmp, &updated)?;
+            if let Err(e) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            rewritten.push(rel);
+        }
+    }
+    Ok((rewritten, skipped))
 }
 
 /// Sort every timeline newest first in place. Returns (rewritten, refused-with-reason).
@@ -1358,6 +1619,11 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
     } else {
         (Vec::new(), Vec::new())
     };
+    let (pl_rewritten, pl_skipped) = if opts.portable_links {
+        fix_portable_links(bundle)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let r = validate_report(bundle)?;
     let conformant = r.errors.is_empty();
     let max_warn = if opts.strict { Some(0) } else { opts.max_warnings };
@@ -1376,6 +1642,10 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
         if opts.fix_timelines {
             s.push_str(&format!(",\n  \"timelines_reordered\": {}", json_list(&tl_reordered, "  ")));
             s.push_str(&format!(",\n  \"timelines_refused\": {}", json_list(&tl_refused, "  ")));
+        }
+        if opts.portable_links {
+            s.push_str(&format!(",\n  \"portable_links_rewritten\": {}", json_list(&pl_rewritten, "  ")));
+            s.push_str(&format!(",\n  \"portable_links_skipped\": {}", json_list(&pl_skipped, "  ")));
         }
         s.push_str("\n}");
         println!("{}", s);
@@ -1408,6 +1678,15 @@ pub fn run(bundle: &Path, opts: &Opts) -> Result<i32> {
             println!("  \x1b[31m✗ timelines not sorted\x1b[0m {} — fix it by hand", msg);
         }
         println!("  sorted timelines newest first in {} file(s)", tl_reordered.len());
+    }
+    if opts.portable_links {
+        for rel in &pl_rewritten {
+            println!("  \x1b[36m→ portable\x1b[0m  {}", rel);
+        }
+        for msg in &pl_skipped {
+            println!("  \x1b[33m! skipped\x1b[0m   {}", msg);
+        }
+        println!("  converted wikilinks in {} file(s)", pl_rewritten.len());
     }
     println!("OKF v{} conformance — {}", OKF_VERSION, bstr);
     println!("  concepts: {}   index.md: {}   log.md: {}", r.concepts, r.indexes, r.logs);

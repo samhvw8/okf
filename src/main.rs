@@ -5,6 +5,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use okf::{bundle, cache, changes, config, graph, pyc, search, timeline, usage, validate, yaml11};
 
+mod correct;
+mod dedup;
 mod gate;
 mod guide;
 mod hook;
@@ -13,6 +15,8 @@ mod init;
 mod install;
 mod keywords;
 mod log;
+mod merge;
+mod sanitize;
 mod spec;
 mod stale;
 mod wake;
@@ -80,6 +84,15 @@ enum Cmd {
         /// Include paths listed in .okfignore.
         #[arg(long)]
         all: bool,
+        /// Expand top BM25 hits across 1-hop typed epistemic edges (superseded_by, x-kc-*), promoting active replacements and surfacing alerts.
+        #[arg(long, conflicts_with = "check_duplicate")]
+        expand: bool,
+        /// Check whether a candidate title/topic already exists in the bundle before creating a concept.
+        #[arg(long, conflicts_with_all = ["expr", "context", "expand"])]
+        check_duplicate: bool,
+        /// Wrap all returned snippets in escaped `<untrusted-source>` tags (`raw/` paths are always fenced).
+        #[arg(long)]
+        fence_untrusted: bool,
     },
     /// Install the okf skill and hooks into the agent harnesses on this machine. With ccp:
     /// through ccp. Without: Claude Code as a plugin, opencode, omp and agy as files of okf's
@@ -91,7 +104,7 @@ enum Cmd {
         /// Compare the installed files with this okf; exit 1 on a difference. Changes nothing.
         #[arg(long, conflicts_with = "yes")]
         check: bool,
-        /// Only these harnesses: claude, ccp, codex, opencode, omp, pi, agy (repeat, or comma-separated).
+        /// Only these harnesses: claude, ccp, codex, opencode, omp, pi, agy, agents, gemini (repeat, or comma-separated).
         #[arg(long, value_delimiter = ',')]
         harness: Vec<String>,
         /// Do not use ccp even when it is installed.
@@ -144,6 +157,95 @@ enum Cmd {
         /// Print the files the check reads (what .gitignore left), and stop.
         #[arg(long, conflicts_with_all = ["json", "check"])]
         files: bool,
+        /// Also detect concepts whose linked or cited concepts inside the bundle are newer.
+        #[arg(long)]
+        drift: bool,
+    },
+    /// Bundle-wide link graph and health audit: PageRank hubs, trust tiers, orphans, wanted pages, broken supersessions, optional --mentions, and standalone --html export.
+    Graph {
+        /// Scan living prose for unlinked plain-text mentions of existing concepts.
+        #[arg(long)]
+        mentions: bool,
+        #[arg(long)]
+        json: bool,
+        /// Write a self-contained zero-CDN 2D force-directed HTML graph explorer to FILE.
+        #[arg(long, value_name = "FILE")]
+        html: Option<PathBuf>,
+        /// Include paths listed in .okfignore.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stamp an OKF v0.3 `verified` entry onto a concept (default actor: `human:$USER`).
+    Verify {
+        /// Bundle-relative concept path (e.g. design/ranking.md).
+        path: String,
+        /// Actor string (`human:<id>`, `process:<id>`, `team:<id>`, or `<tool>/<version>`).
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safe tri-state fact sweep: update authoritative concept (bumping generated.at), refactor living restatements into links, and preserve historical records untouched.
+    Correct {
+        /// Short name of the fact being updated (for the log entry).
+        #[arg(long)]
+        fact: String,
+        /// Stale literal claim to replace.
+        #[arg(long = "old")]
+        stale_claim: String,
+        /// Replacement claim text.
+        #[arg(long = "new")]
+        replacement: String,
+        /// Bundle-relative path to the authoritative concept.
+        #[arg(long)]
+        source: String,
+        /// Apply edits atomically with SHA-256 CAS checks and append a log entry (default: dry run).
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Two-phase SHA-256 CAS duplicate concept scanner and merger.
+    Dedup {
+        /// Write candidate manifest JSON (all entries `approved: false`) to FILE.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Apply ONLY entries marked `approved: true` in MANIFEST with SHA-256 CAS checks.
+        #[arg(long, value_name = "FILE", conflicts_with = "out")]
+        apply: Option<PathBuf>,
+        /// With --apply, mark dropped duplicates `status: deprecated` with `superseded_by` instead of removing them.
+        #[arg(long)]
+        deprecate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pre-publish DLP, secret, workstation-path, and air-gap link scanner (exit 1 on violations).
+    Sanitize {
+        /// Also fail on broken internal `.md` links (wanted pages).
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+        /// Include paths listed in .okfignore.
+        #[arg(long)]
+        all: bool,
+    },
+    /// OKF-aware Git 3-way merge driver for `log.md` and `index.md` (`%O %A %B`).
+    MergeDriver {
+        /// Base file (`%O`).
+        base: Option<PathBuf>,
+        /// Ours file (`%A`, overwritten atomically on clean merge).
+        ours: Option<PathBuf>,
+        /// Theirs file (`%B`).
+        theirs: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = merge::MergeMode::Auto)]
+        mode: merge::MergeMode,
+        /// Optional repository-relative path hint (`%P`) for mode detection.
+        #[arg(long)]
+        path: Option<String>,
+        /// Print `.gitattributes` and `git config` setup instructions and exit.
+        #[arg(long)]
+        setup_hint: bool,
     },
     /// One section (path#heading), a line range (path:A-B), a file (path: the whole text when it is
     /// short, else its outline), or the whole file (--all). Several targets print one after another.
@@ -173,7 +275,8 @@ enum Cmd {
         #[arg(long)]
         adopt: bool,
         /// Optional bundle path (same as `--bundle`).
-        bundle: Option<PathBuf>,
+        #[arg(value_name = "BUNDLE")]
+        bundle_pos: Option<PathBuf>,
     },
     /// Keyword tools: propose missing keywords from replay events.
     Keywords {
@@ -244,6 +347,9 @@ enum Cmd {
         /// dated lists, tables with a date column), keeping every line, then validate. Implies --fix-log-order.
         #[arg(long)]
         fix_timelines: bool,
+        /// Convert unambiguous Obsidian `[[wikilinks]]` in living notes to RFC 3986 `%20`-encoded relative Markdown links, then validate.
+        #[arg(long)]
+        portable_links: bool,
         /// Print a JSON report.
         #[arg(long)]
         json: bool,
@@ -707,7 +813,7 @@ fn find_log_fallback(
     };
     writeln!(out, "No match for {q:?} in concepts. From log.md (what --log searches):")?;
     for h in &hits {
-        writeln!(out, "{}", hit_line(&ix, &b, h, &q))?;
+        writeln!(out, "{}", hit_line(&ix, &b, h, &q, false))?;
     }
     let d = &b.docs[top.doc];
     let target = match d.sections.get(top.sec) {
@@ -729,7 +835,7 @@ fn unmatched_note(words: &[String], out: &mut Vec<u8>) -> Result<()> {
 }
 
 fn status_suffix(m: &bundle::Meta) -> String {
-    if !m.superseded_by.is_empty() {
+    let mut s = if !m.superseded_by.is_empty() {
         format!("  [superseded -> {}]", m.superseded_by)
     } else if m.status.eq_ignore_ascii_case("superseded") {
         "  [superseded]".to_string()
@@ -737,10 +843,17 @@ fn status_suffix(m: &bundle::Meta) -> String {
         "  [deprecated]".to_string()
     } else {
         String::new()
+    };
+    if !m.is_superseded()
+        && !m.status.eq_ignore_ascii_case("deprecated")
+        && bundle::is_stale_after(&m.stale_after, &m.date, chrono::Utc::now())
+    {
+        s.push_str("  [stale]");
     }
+    s
 }
 
-fn hit_line_cached(loaded: &cache::LoadedCache, docs: &mut std::collections::HashMap<usize, bundle::Doc>, h: &search::Hit, q: &str) -> String {
+fn hit_line_cached(loaded: &cache::LoadedCache, docs: &mut std::collections::HashMap<usize, bundle::Doc>, h: &search::Hit, q: &str, fence: bool) -> String {
     let d = docs.entry(h.doc).or_insert_with(|| {
         loaded.hydrate_doc(h.doc).unwrap_or_else(|| {
             let dm = loaded.doc_meta(h.doc);
@@ -765,11 +878,16 @@ fn hit_line_cached(loaded: &cache::LoadedCache, docs: &mut std::collections::Has
     let size = s.map(|s| s.end + 1 - s.start).unwrap_or(d.lines);
     let tok = s.map(|s| s.body.len() / 4).unwrap_or(d.meta.description.len() / 4);
     let snip = search::snippet_with_tok(loaded.tokenizer(), d, s, q, 150);
+    let snip = if !snip.is_empty() && (fence || d.rel.to_ascii_lowercase().starts_with("raw/")) {
+        bundle::fence_untrusted(&d.rel, &snip)
+    } else {
+        snip
+    };
     let suf = status_suffix(&d.meta);
     format!("{target}  [{size} lines, ~{tok} tok]  {}{suf}\n    {snip}", d.meta.title)
 }
 
-fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str) -> String {
+fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str, fence: bool) -> String {
     let d = &b.docs[h.doc];
     let s = d.sections.get(h.sec);
     let target = match s {
@@ -779,6 +897,11 @@ fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str) -> String {
     let size = s.map(|s| s.end + 1 - s.start).unwrap_or(d.lines);
     let tok = s.map(|s| s.body.len() / 4).unwrap_or(d.meta.description.len() / 4);
     let snip = search::snippet(ix, d, s, q, 150);
+    let snip = if !snip.is_empty() && (fence || d.rel.to_ascii_lowercase().starts_with("raw/")) {
+        bundle::fence_untrusted(&d.rel, &snip)
+    } else {
+        snip
+    };
     let suf = status_suffix(&d.meta);
     format!("{target}  [{size} lines, ~{tok} tok]  {}{suf}\n    {snip}", d.meta.title)
 }
@@ -786,7 +909,7 @@ fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str) -> String {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let part = cli.part.unwrap_or(1).max(1);
-    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Changed { json: true, .. } | Cmd::Stale { json: true, .. } | Cmd::Stale { files: true, .. } | Cmd::Gate { json: true, .. } | Cmd::Config { json: true, cmd: None })
+    let raw = matches!(cli.cmd, Cmd::Find { json: true, .. } | Cmd::Changed { json: true, .. } | Cmd::Stale { json: true, .. } | Cmd::Stale { files: true, .. } | Cmd::Gate { json: true, .. } | Cmd::Config { json: true, cmd: None } | Cmd::Graph { json: true, .. } | Cmd::Verify { json: true, .. } | Cmd::Correct { json: true, .. } | Cmd::Sanitize { json: true, .. } | Cmd::Dedup { json: true, .. })
         || (matches!(cli.cmd, Cmd::Spec { .. }) && cli.part.is_none());
     let mut buf: Vec<u8> = Vec::new();
     let r = run(cli, &mut buf);
@@ -832,6 +955,7 @@ fn find_multi_bundle(
     json: bool,
     all: bool,
     scope: Option<&FindScope>,
+    fence_untrusted: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use rayon::prelude::*;
@@ -887,7 +1011,7 @@ fn find_multi_bundle(
                 let mh: Vec<MultiHit> = hits
                     .into_iter()
                     .map(|h| {
-                        let line_text = format!("{prefix}{}", hit_line_cached(&loaded, &mut hydrated, &h, &q));
+                        let line_text = format!("{prefix}{}", hit_line_cached(&loaded, &mut hydrated, &h, &q, fence_untrusted));
                         let d = &hydrated[&h.doc];
                         let s = d.sections.get(h.sec);
                         MultiHit {
@@ -923,7 +1047,7 @@ fn find_multi_bundle(
                     let s = d.sections.get(h.sec);
                     let slug = s.map(|x| x.slug.clone()).unwrap_or_default();
                     let lines = s.map(|x| [x.start, x.end]);
-                    let line_text = format!("{prefix}{}", hit_line(&ix, &b, &h, &q));
+                    let line_text = format!("{prefix}{}", hit_line(&ix, &b, &h, &q, fence_untrusted));
                     MultiHit {
                         own,
                         bundle: root.clone(),
@@ -1046,8 +1170,8 @@ fn find_multi_bundle(
 fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
     bundle::set_symlink_guard(config::symlink_guard());
     match cli.cmd {
-        Cmd::Validate { dir, strict, max_warnings, migrate, fix_log_order, fix_timelines, json } => {
-            let opts = validate::Opts { strict, max_warnings, migrate, fix_log_order, fix_timelines, json };
+        Cmd::Validate { dir, strict, max_warnings, migrate, fix_log_order, fix_timelines, portable_links, json } => {
+            let opts = validate::Opts { strict, max_warnings, migrate, fix_log_order, fix_timelines, portable_links, json };
             std::process::exit(validate::run(&dir, &opts)?);
         }
         Cmd::Init { target, title, force, templates } => {
@@ -1055,6 +1179,19 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         Cmd::Template { name, templates } => {
             std::process::exit(init::template(&name, templates.as_deref())?);
+        }
+        Cmd::MergeDriver { base, ours, theirs, mode, path, setup_hint } => {
+            if setup_hint {
+                return merge::print_setup_hint(out);
+            }
+            let (Some(b), Some(o), Some(t)) = (base, ours, theirs) else {
+                bail!("okf merge-driver requires <BASE> <OURS> <THEIRS> (or --setup-hint)");
+            };
+            let code = merge::run(&b, &o, &t, mode, path.as_deref())?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
         }
         Cmd::Batch => return batch(),
         Cmd::Hook { cmd } => {
@@ -1098,8 +1235,8 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             let root = bundle_root(&pos_bundle.or(cli.bundle))?;
             return log::run(&root, sub);
         }
-        Cmd::Index { check, adopt, bundle } => {
-            let root = bundle_root(&cli.bundle.or(bundle))?;
+        Cmd::Index { check, adopt, bundle_pos } => {
+            let root = bundle_root(&cli.bundle.or(bundle_pos))?;
             if check {
                 let missing = index::missing_from_index(&root);
                 if missing.is_empty() {
@@ -1121,7 +1258,129 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             return Ok(());
         }
         Cmd::Keywords { cmd } => return keywords::run(cmd),
-        Cmd::Find { query, expr, limit, context, workspace, all_bundles, log, json, all } => {
+        Cmd::Find { query, expr, limit, context, workspace, all_bundles, log, json, all, expand, check_duplicate, fence_untrusted } => {
+            if check_duplicate {
+                let root = bundle_root(&cli.bundle)?;
+                let q = query.join(" ");
+                let opts = LoadOpts { ignore: !all, count_ignored: false };
+                let b = load_with(&root, opts)?;
+                let ix = Index::build(&b, false, None);
+                let rep = search::check_duplicate(&b, &ix, &q, limit);
+                if json {
+                    let v = serde_json::json!({
+                        "query": rep.query,
+                        "create_safety": rep.create_safety,
+                        "matches": rep.matches.iter().map(|m| serde_json::json!({
+                            "path": m.path,
+                            "title": m.title,
+                            "similarity": m.similarity,
+                            "bm25_score": m.bm25_score,
+                            "reason": m.reason,
+                        })).collect::<Vec<_>>(),
+                    });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+                } else {
+                    writeln!(out, "create_safety: {}  (query: {:?})", rep.create_safety, rep.query)?;
+                    for m in &rep.matches {
+                        writeln!(out, "  {}  [sim={:.2}, bm25={:.2}]  {} — {}", m.path, m.similarity, m.bm25_score, m.title, m.reason)?;
+                    }
+                    if rep.matches.is_empty() {
+                        writeln!(out, "  no similar concepts found")?;
+                    }
+                }
+                return Ok(());
+            }
+            if expand {
+                let spec = match &expr {
+                    Some(e) => Some(
+                        search::QuerySpec::parse(&search::Tokenizer::new(), e)
+                            .map_err(|msg| anyhow::anyhow!("bad --query {e:?}: {msg}. See: okf find --help"))?,
+                    ),
+                    None => None,
+                };
+                let spec = spec.as_ref();
+                let queries: Vec<String> = if let Some(s) = spec {
+                    vec![s.text.clone()]
+                } else if query.len() > 1 && query.iter().any(|a| a.trim().contains(' ')) {
+                    query.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect()
+                } else {
+                    vec![query.join(" ")]
+                };
+                let root = bundle_root(&cli.bundle)?;
+                let q = queries.join(" ");
+                let opts = LoadOpts { ignore: !all, count_ignored: false };
+                let b = load_with(&root, opts)?;
+                let ix = Index::build(&b, log, None);
+                let (base_hits, approx) = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit.max(20));
+                let (expanded, alerts) = search::expand_hits_epistemic(&b, &base_hits, limit, 2);
+                if json {
+                    let hits_json: Vec<_> = expanded
+                        .iter()
+                        .map(|eh| {
+                            let d = &b.docs[eh.hit.doc];
+                            let s = d.sections.get(eh.hit.sec);
+                            serde_json::json!({
+                                "path": d.rel,
+                                "section": s.map(|s| s.slug.clone()),
+                                "score": eh.hit.score,
+                                "base_score": eh.base_score,
+                                "graph_boost": eh.graph_boost,
+                                "graph_expanded": eh.graph_expanded,
+                                "via_edges": eh.via_edges.iter().map(|e| serde_json::json!({
+                                    "from": e.from, "type": e.kind, "direction": e.direction
+                                })).collect::<Vec<_>>(),
+                                "lines": s.map(|s| [s.start, s.end]),
+                                "title": d.meta.title,
+                            })
+                        })
+                        .collect();
+                    let alerts_json: Vec<_> = alerts
+                        .iter()
+                        .map(|a| serde_json::json!({"type": a.kind, "source": a.source, "target": a.target}))
+                        .collect();
+                    writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({
+                        "hits": hits_json,
+                        "epistemic_alerts": alerts_json,
+                    }))?)?;
+                } else if expanded.is_empty() {
+                    writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                    no_match_filters(spec, out)?;
+                } else {
+                    for eh in &expanded {
+                        let line = hit_line(&ix, &b, &eh.hit, &q, fence_untrusted);
+                        if eh.graph_expanded || eh.graph_boost > 0.0 {
+                            let via = eh
+                                .via_edges
+                                .first()
+                                .map(|e| format!("  [+graph via {} from {}]", e.kind, e.from))
+                                .unwrap_or_default();
+                            if let Some((head, tail)) = line.split_once('\n') {
+                                writeln!(out, "{head}{via}\n{tail}")?;
+                            } else {
+                                writeln!(out, "{line}{via}")?;
+                            }
+                        } else {
+                            writeln!(out, "{line}")?;
+                        }
+                    }
+                    if !alerts.is_empty() {
+                        writeln!(out, "Epistemic alerts:")?;
+                        for a in &alerts {
+                            writeln!(out, "  [{}] {} -> {}", a.kind, a.source, a.target)?;
+                        }
+                    }
+                    approx_note(&approx, out)?;
+                    unmatched_note(&filter_unmatched(ix.unmatched_words(&q), &approx), out)?;
+                    let top = &expanded[0].hit;
+                    let d = &b.docs[top.doc];
+                    let target = match d.sections.get(top.sec) {
+                        Some(s) if !s.slug.is_empty() => format!("{}#{}", d.rel, s.slug),
+                        _ => d.rel.clone(),
+                    };
+                    writeln!(out, "Read the best: okf show {target}   (bundle: {})", root.display())?;
+                }
+                return Ok(());
+            }
             let spec = match &expr {
                 Some(e) => Some(
                     search::QuerySpec::parse(&search::Tokenizer::new(), e)
@@ -1150,7 +1409,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                     scope.warn();
                     if scope.has_extra() {
                         let fs = FindScope { own: scope.own_root(), context: context.as_deref() };
-                        return find_multi_bundle(&scope.roots(), &queries, spec, limit, log, json, all, Some(&fs), out);
+                        return find_multi_bundle(&scope.roots(), &queries, spec, limit, log, json, all, Some(&fs), fence_untrusted, out);
                     }
                     if scope.configured || scope.own.is_some() {
                         // The own bundle alone, or no bundle at all: the single-bundle path.
@@ -1164,7 +1423,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                     if bundles.is_empty() {
                         bail!("no .okf/ bundles found under {}", cwd.display());
                     }
-                    return find_multi_bundle(&bundles, &queries, spec, limit, log, json, all, None, out);
+                    return find_multi_bundle(&bundles, &queries, spec, limit, log, json, all, None, fence_untrusted, out);
                 }
             }
             let root = bundle_root(&cli.bundle)?;
@@ -1198,7 +1457,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                 } else {
                     let mut hydrated: std::collections::HashMap<usize, bundle::Doc> = std::collections::HashMap::new();
                     for h in &hits {
-                        writeln!(out, "{}", hit_line_cached(&loaded, &mut hydrated, h, &q))?;
+                        writeln!(out, "{}", hit_line_cached(&loaded, &mut hydrated, h, &q, fence_untrusted))?;
                     }
                     if !rel.is_empty() {
                         writeln!(out, "Check before changing these (linked decisions and architecture):")?;
@@ -1248,7 +1507,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                     }
                 } else {
                     for h in &hits {
-                        writeln!(out, "{}", hit_line(&ix, &b, h, &q))?;
+                        writeln!(out, "{}", hit_line(&ix, &b, h, &q, fence_untrusted))?;
                     }
                     let rel = ix.related(&b, &hits, 3, 3);
                     if !rel.is_empty() {
@@ -1311,11 +1570,11 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             }
         };
         let Cmd::Changed { since, until, json } = &cli.cmd else {
-            let Cmd::Stale { json, check, files } = cli.cmd else { unreachable!() };
+            let Cmd::Stale { json, check, files, drift } = cli.cmd else { unreachable!() };
             if files {
                 return stale::files(&bundles, out);
             }
-            return stale::run(&bundles, json, check, out);
+            return stale::run(&bundles, json, check, drift, out);
         };
         let since = changes::parse_when(since, false)?;
         let until = match until {
@@ -1339,6 +1598,77 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         Cmd::Show { .. } => unreachable!(),
         Cmd::Changed { .. } | Cmd::Stale { .. } => unreachable!(),
         Cmd::Install { .. } | Cmd::Uninstall { .. } => unreachable!(),
+        Cmd::Graph { mentions, json, html, all } => {
+            let opts = LoadOpts { ignore: !all, count_ignored: false };
+            let b = load_with(&root, opts)?;
+            let audit = graph::audit(&b, mentions);
+            if let Some(html_path) = html {
+                let title = config::label(&root);
+                let content = graph::render_html(&audit, &title);
+                if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let tmp = html_path.with_extension("html.tmp");
+                std::fs::write(&tmp, &content)?;
+                if let Err(e) = std::fs::rename(&tmp, &html_path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                let concepts = audit.nodes.iter().filter(|n| !n.is_index).count();
+                writeln!(
+                    out,
+                    "Wrote {} ({concepts} concepts, {} edges, {} bytes)",
+                    html_path.display(),
+                    audit.edges.len(),
+                    content.len()
+                )?;
+            } else if json {
+                graph::render_json(&audit, out)?;
+            } else {
+                graph::render_text(&audit, out)?;
+            }
+        }
+        Cmd::Verify { path, by, json } => {
+            correct::verify_note(&root, &path, by.as_deref(), json, out)?;
+        }
+        Cmd::Correct { fact, stale_claim, replacement, source, apply, json } => {
+            let opts = correct::CorrectOpts {
+                bundle_root: root,
+                fact,
+                old_claim: stale_claim,
+                new_claim: replacement,
+                source,
+                apply,
+                as_json: json,
+            };
+            let code = correct::correct_fact(&opts, out)?;
+            if code != 0 {
+                write!(std::io::stdout(), "{}", String::from_utf8_lossy(out))?;
+                std::process::exit(code);
+            }
+        }
+        Cmd::Dedup { out: out_manifest, apply, deprecate, json } => {
+            let opts = dedup::DedupOpts {
+                bundle_root: root,
+                out_manifest,
+                apply_manifest: apply,
+                deprecate,
+                as_json: json,
+            };
+            let code = dedup::run(&opts, out)?;
+            if code != 0 {
+                write!(std::io::stdout(), "{}", String::from_utf8_lossy(out))?;
+                std::process::exit(code);
+            }
+        }
+        Cmd::Sanitize { strict, json, all } => {
+            let code = sanitize::run(&root, strict, json, all, out)?;
+            if code != 0 {
+                write!(std::io::stdout(), "{}", String::from_utf8_lossy(out))?;
+                std::process::exit(code);
+            }
+        }
+        Cmd::MergeDriver { .. } => unreachable!(),
         Cmd::Links { path } => {
             let opts = LoadOpts::default();
             let b = if cache::cache_enabled() {
@@ -1419,7 +1749,7 @@ fn batch() -> Result<()> {
             let mut hydrated: std::collections::HashMap<usize, bundle::Doc> = std::collections::HashMap::new();
             let mut secs: Vec<serde_json::Value> = Vec::new();
             for h in hits.iter().take(limit) {
-                text.push_str(&hit_line_cached(loaded, &mut hydrated, h, q));
+                text.push_str(&hit_line_cached(loaded, &mut hydrated, h, q, false));
                 text.push('\n');
                 let d = &hydrated[&h.doc];
                 let (slug, chars) = match d.sections.get(h.sec) {
@@ -1470,7 +1800,7 @@ fn batch() -> Result<()> {
         }
         let mut secs: Vec<serde_json::Value> = Vec::new();
         for h in hits.iter().take(limit) {
-            text.push_str(&hit_line(ix, b, h, q));
+            text.push_str(&hit_line(ix, b, h, q, false));
             text.push('\n');
             let d = &b.docs[h.doc];
             let (slug, chars) = match d.sections.get(h.sec) {

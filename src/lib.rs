@@ -32,6 +32,9 @@ pub mod usage;
 pub mod validate;
 pub mod yaml11;
 
-pub use bundle::{Bundle, Doc, LoadOpts, Meta, Section};
+pub use bundle::{Bundle, Doc, EpistemicKind, LoadOpts, Meta, Section, TrustTier};
 pub use cache::LoadedCache;
-pub use search::{FileHit, FusedScore, Hit, Index, QuerySpec, Tokenizer, rrf_fuse};
+pub use search::{
+    DupMatch, DuplicateReport, EpistemicAlert, ExpandedHit, FileHit, FusedScore, Hit, Index,
+    QuerySpec, Tokenizer, ViaEdge, check_duplicate, expand_hits_epistemic, rrf_fuse,
+};

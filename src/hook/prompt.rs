@@ -465,6 +465,11 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
                 } else {
                     String::new()
                 };
+                let snippet = if !snippet.is_empty() && rel.to_ascii_lowercase().starts_with("raw/") {
+                    bundle::fence_untrusted(rel, &snippet)
+                } else {
+                    snippet
+                };
                 files.push(FileHit {
                     display_path: rel.to_string(),
                     title: title.to_string(),
@@ -565,6 +570,11 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str, seen: &HashS
                         .first()
                         .map(|s| one_line_snippet(&s.body, 120))
                         .unwrap_or_default()
+                };
+                let snippet = if !snippet.is_empty() && d.rel.to_ascii_lowercase().starts_with("raw/") {
+                    bundle::fence_untrusted(&d.rel, &snippet)
+                } else {
+                    snippet
                 };
                 files.push(FileHit {
                     display_path: d.rel.clone(),
@@ -729,6 +739,11 @@ fn evaluate_multi_bundle(
                         .map(|s| s.slug.clone())
                         .unwrap_or_default();
                     let snippet = one_line_snippet(&dm.meta.description, 120);
+                    let snippet = if !snippet.is_empty() && rel.to_ascii_lowercase().starts_with("raw/") {
+                        bundle::fence_untrusted(rel, &snippet)
+                    } else {
+                        snippet
+                    };
                     out.push(MultiCandidate {
                         own,
                         name_hit,
@@ -763,6 +778,11 @@ fn evaluate_multi_bundle(
                     let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
                     let slug = d.sections.get(h.sec).map(|s| s.slug.clone()).unwrap_or_default();
                     let snippet = one_line_snippet(&d.meta.description, 120);
+                    let snippet = if !snippet.is_empty() && d.rel.to_ascii_lowercase().starts_with("raw/") {
+                        bundle::fence_untrusted(&d.rel, &snippet)
+                    } else {
+                        snippet
+                    };
                     out.push(MultiCandidate {
                         own,
                         name_hit,

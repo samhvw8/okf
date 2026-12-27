@@ -29,6 +29,14 @@ pub const SKILL_FILES: &[(&str, &str)] = &[
     ("reference/SPEC.md", include_str!("../skills/okf/reference/SPEC.md")),
     ("reference/commands.md", include_str!("../skills/okf/reference/commands.md")),
     ("reference/search-scope.md", include_str!("../skills/okf/reference/search-scope.md")),
+    ("reference/workflows/correct.md", include_str!("../skills/okf/reference/workflows/correct.md")),
+    ("reference/workflows/distill.md", include_str!("../skills/okf/reference/workflows/distill.md")),
+    ("reference/workflows/graph.md", include_str!("../skills/okf/reference/workflows/graph.md")),
+    ("reference/workflows/ingest.md", include_str!("../skills/okf/reference/workflows/ingest.md")),
+    ("reference/workflows/lint.md", include_str!("../skills/okf/reference/workflows/lint.md")),
+    ("reference/workflows/query.md", include_str!("../skills/okf/reference/workflows/query.md")),
+    ("reference/workflows/share-pull.md", include_str!("../skills/okf/reference/workflows/share-pull.md")),
+    ("reference/workflows/wikiskill.md", include_str!("../skills/okf/reference/workflows/wikiskill.md")),
     ("templates/concept.md", include_str!("../skills/okf/templates/concept.md")),
     ("templates/index.md", include_str!("../skills/okf/templates/index.md")),
     ("templates/log.md", include_str!("../skills/okf/templates/log.md")),
@@ -93,7 +101,7 @@ fn stamped(content: &str) -> String {
 }
 
 /// The harness names --harness takes. `ccp` is Claude Code through ccp.
-pub const HARNESSES: &[&str] = &["claude", "ccp", "codex", "opencode", "omp", "pi", "agy"];
+pub const HARNESSES: &[&str] = &["claude", "ccp", "codex", "opencode", "omp", "pi", "agy", "agents", "gemini"];
 
 fn plan(o: &Opts, home: &Path) -> (Vec<Step>, Vec<String>) {
     let want = |h: &str| o.harness.is_empty() || o.harness.iter().any(|x| x == h);
@@ -210,6 +218,45 @@ fn plan(o: &Opts, home: &Path) -> (Vec<Step>, Vec<String>) {
             steps.push(Step::Folder { harness: "agy", what: "the okf plugin: hooks and the skill", path: dir.join("plugins/okf"), files });
         } else {
             skipped.push(format!("agy: {} does not exist", dir.display()));
+        }
+    }
+    if want("agents") {
+        let dir = home.join(".agents");
+        let explicit = o.harness.iter().any(|x| x == "agents");
+        if dir.is_dir() || home.join(".cursor").is_dir() || explicit {
+            steps.push(Step::Folder {
+                harness: "agents",
+                what: "the okf skill in ~/.agents/skills/okf (agentskills.io: Cursor, Copilot, OpenCode, Codex)",
+                path: dir.join("skills/okf"),
+                files: skill_files(""),
+            });
+        } else {
+            skipped.push(format!("agents: neither {} nor ~/.cursor exists", dir.display()));
+        }
+    }
+    if want("gemini") {
+        if on_path("gemini").is_some() {
+            if o.uninstall {
+                steps.push(Step::Run {
+                    harness: "gemini",
+                    what: "remove the okf Gemini CLI extension".into(),
+                    program: "gemini".into(),
+                    args: vec!["extensions".into(), "uninstall".into(), "okf".into()],
+                });
+            } else {
+                steps.push(Step::Run {
+                    harness: "gemini",
+                    what: "install the okf Gemini CLI extension (gemini-extension.json)".into(),
+                    program: "gemini".into(),
+                    args: vec![
+                        "extensions".into(),
+                        "install".into(),
+                        format!("https://github.com/{REPO}"),
+                    ],
+                });
+            }
+        } else {
+            skipped.push("gemini: the gemini command is not on PATH".to_string());
         }
     }
     (steps, skipped)

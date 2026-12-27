@@ -113,10 +113,11 @@ fn format_entry(e: &ConceptEntry, shared: &BTreeSet<String>) -> String {
             }
         }
     }
+    let target = bundle::percent_encode_path(&e.file_name);
     if desc.is_empty() {
-        format!("* [{}]({})", e.title, e.file_name)
+        format!("* [{}]({target})", e.title)
     } else {
-        format!("* [{}]({}) - {desc}", e.title, e.file_name)
+        format!("* [{}]({target}) - {desc}", e.title)
     }
 }
 
@@ -129,7 +130,19 @@ fn scan_bundle(bundle_root: &Path) -> Result<(BTreeMap<PathBuf, Vec<ConceptEntry
     for entry in WalkDir::new(bundle_root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            if name.starts_with('.') {
+                return false;
+            }
+            if e.depth() == 1 && e.file_type().is_dir() && name.eq_ignore_ascii_case("raw") {
+                return false;
+            }
+            true
+        })
     {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
@@ -247,7 +260,8 @@ fn render_block(entries: &mut [ConceptEntry], child_dirs: &[String]) -> String {
         lines.push(format_entry(e, &shared));
     }
     for sub in child_dirs {
-        lines.push(format!("* [{}]({sub}/index.md)", humanize_name(sub)));
+        let enc = bundle::percent_encode_path(sub);
+        lines.push(format!("* [{}]({enc}/index.md)", humanize_name(sub)));
     }
     lines.push(MARK_END.to_string());
     lines.join("\n")
@@ -345,6 +359,8 @@ fn linked_targets(index_text: &str, dir_rel: &str) -> BTreeSet<String> {
                 let raw = index_text[i + 2..i + 2 + close].trim();
                 let target = raw.split('#').next().unwrap_or("").trim();
                 let target = target.trim_matches(|c| c == '<' || c == '>');
+                let decoded = bundle::percent_decode(target);
+                let target = decoded.as_str();
                 if target.ends_with(".md") && !target.contains("://") {
                     let norm = if let Some(abs) = target.strip_prefix('/') {
                         abs.strip_prefix(".okf/").unwrap_or(abs).to_string()
@@ -435,11 +451,21 @@ fn append_missing(existing: &str, dir_rel: &str, entries: &[ConceptEntry], child
     undated.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let mut lines: Vec<String> = dated.into_iter().chain(undated).map(|e| format_entry(e, &shared)).collect();
     for sub in child_dirs {
-        let linked_dir = [format!("]({sub}/"), format!("]({sub})"), format!("](./{sub}/"), format!("](./{sub})")]
-            .iter()
-            .any(|p| existing.contains(p.as_str()));
+        let enc = bundle::percent_encode_path(sub);
+        let linked_dir = [
+            format!("]({sub}/"),
+            format!("]({sub})"),
+            format!("](./{sub}/"),
+            format!("](./{sub})"),
+            format!("]({enc}/"),
+            format!("]({enc})"),
+            format!("](./{enc}/"),
+            format!("](./{enc})"),
+        ]
+        .iter()
+        .any(|p| existing.contains(p.as_str()));
         if !linked_dir {
-            lines.push(format!("* [{}]({sub}/index.md)", humanize_name(sub)));
+            lines.push(format!("* [{}]({enc}/index.md)", humanize_name(sub)));
         }
     }
     if lines.is_empty() {
