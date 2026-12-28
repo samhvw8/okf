@@ -139,7 +139,12 @@ fn find_expired_and_drift(bundle: &crate::bundle::Bundle, want_drift: bool) -> (
             }
             let c_disp = if !d.meta.generated_at.is_empty() { d.meta.generated_at.clone() } else { c_ymd.clone() };
             let mut newer: BTreeMap<String, String> = BTreeMap::new();
-            for target in d.links.iter().chain(d.meta.source_refs.iter()) {
+            for target in d
+                .links
+                .iter()
+                .chain(d.meta.source_refs.iter())
+                .chain(d.meta.epistemic.iter().map(|(_, t)| t))
+            {
                 if target == &d.rel {
                     continue;
                 }

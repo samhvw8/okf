@@ -1037,6 +1037,9 @@ fn validate_report(bundle: &Path) -> Result<Report> {
     let legacy = bundle_is_legacy(&bundle_abs);
     let files = md_files(bundle)?;
     for (path, rel) in &files {
+        if !cfg!(feature = "python-parity") && crate::bundle::is_raw_rel(rel) {
+            continue;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let parent_rel = rel.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let dir_abs = bundle_abs.join(parent_rel);

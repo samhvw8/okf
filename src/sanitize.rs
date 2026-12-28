@@ -117,7 +117,7 @@ fn scan_text(
     check_links: bool,
     findings: &mut BTreeSet<(String, usize, &'static str, String)>,
 ) {
-    let is_raw_file = rel.to_ascii_lowercase().starts_with("raw/");
+    let is_raw_file = crate::bundle::is_raw_rel(rel);
     for (idx, line) in text.lines().enumerate() {
         let lineno = idx + 1;
         for (rule, re) in SECRET_RULES.iter() {
@@ -178,7 +178,7 @@ fn scan_text(
                 }
                 if !is_raw_file {
                     let resolved = crate::bundle::resolve_link(rel, &decoded);
-                    if resolved.to_ascii_lowercase().starts_with("raw/") {
+                    if crate::bundle::is_raw_rel(&resolved) {
                         findings.insert((
                             rel.to_string(),
                             lineno,

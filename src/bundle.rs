@@ -1360,19 +1360,86 @@ pub fn link_targets(from: &str, text: &str) -> Vec<String> {
     out
 }
 
+/// True when any path component equals `raw` (case-insensitive), matching both `raw/...`
+/// and nested `wiki/raw/...` untrusted-source folders.
+pub fn is_raw_rel(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(|c| c.eq_ignore_ascii_case("raw"))
+}
+
+/// Strip invisible zero-width, bidi override, tag, and C0 control chars (keeping `\n` and `\t`).
+fn strip_invisible_controls(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            if c == '\n' || c == '\t' {
+                return true;
+            }
+            if u < 0x20 || u == 0x7F {
+                return false;
+            }
+            if matches!(
+                u,
+                0x200B..=0x200F
+                    | 0x202A..=0x202E
+                    | 0x2060..=0x2064
+                    | 0x2066..=0x2069
+                    | 0xFEFF
+                    | 0x00AD
+                    | 0xE0000..=0xE007F
+            ) {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Wrap untrusted excerpt text (such as `raw/` artifacts) in an escaped `<untrusted-source>`
 /// boundary so prompt injection payloads cannot spoof instructions or close the delimiter.
 pub fn fence_untrusted(rel_path: &str, text: &str) -> String {
-    let attr = rel_path
+    let attr = strip_invisible_controls(rel_path)
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
-    let body = text
+    let body = strip_invisible_controls(text)
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     format!("<untrusted-source path=\"{attr}\">{body}</untrusted-source>")
+}
+
+/// Wrap multi-line untrusted content (such as `okf show raw/...`) while keeping readable code
+/// blocks inside `<untrusted-source>` and neutralizing delimiter/instruction tags case-insensitively.
+pub fn fence_untrusted_block(rel_path: &str, text: &str) -> String {
+    let attr = strip_invisible_controls(rel_path)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let mut body = strip_invisible_controls(text);
+    for (needle, repl) in [
+        ("</untrusted-source", "&lt;/untrusted-source"),
+        ("<untrusted-source", "&lt;untrusted-source"),
+        ("</okf_docs", "&lt;/okf_docs"),
+        ("<okf_docs", "&lt;okf_docs"),
+        ("</system", "&lt;/system"),
+        ("<system", "&lt;system"),
+    ] {
+        let mut out = String::with_capacity(body.len());
+        let low = body.to_ascii_lowercase();
+        let mut pos = 0usize;
+        while let Some(idx) = low[pos..].find(needle) {
+            let s = pos + idx;
+            out.push_str(&body[pos..s]);
+            out.push_str(repl);
+            pos = s + needle.len();
+        }
+        out.push_str(&body[pos..]);
+        body = out;
+    }
+    let body = body.trim_end_matches('\n');
+    format!("<untrusted-source path=\"{attr}\">\n{body}\n</untrusted-source>\n")
 }
 
 /// Strip auto-generated marker blocks (`<!-- related:begin -->...<!-- related:end -->` and

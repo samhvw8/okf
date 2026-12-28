@@ -48,12 +48,12 @@ impl Graph {
         let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, d) in b.docs.iter().enumerate() {
-            if d.is_log {
+            if d.is_log || crate::bundle::is_raw_rel(&d.rel) {
                 continue;
             }
             for l in &d.links {
                 let Some(&j) = at.get(l.as_str()) else { continue };
-                if j == i || b.docs[j].is_log {
+                if j == i || b.docs[j].is_log || crate::bundle::is_raw_rel(&b.docs[j].rel) {
                     continue;
                 }
                 if !out[i].contains(&j) {
@@ -280,7 +280,7 @@ fn scan_unlinked_mentions(b: &Bundle, at: &FxHashMap<&str, usize>) -> Vec<Unlink
     let mut term_to_target: Vec<(String, String)> = Vec::new();
     let mut seen_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for d in &b.docs {
-        if d.is_index || d.is_log {
+        if d.is_index || d.is_log || crate::bundle::is_raw_rel(&d.rel) {
             continue;
         }
         let stem = d.rel.rsplit('/').next().unwrap_or(&d.rel).trim_end_matches(".md");
@@ -324,7 +324,7 @@ fn scan_unlinked_mentions(b: &Bundle, at: &FxHashMap<&str, usize>) -> Vec<Unlink
     let mut mentions = Vec::new();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     for d in &b.docs {
-        if d.is_index || d.is_log {
+        if d.is_index || d.is_log || crate::bundle::is_raw_rel(&d.rel) {
             continue;
         }
         let path = b.root.join(&d.rel);
@@ -411,7 +411,12 @@ pub fn audit(b: &Bundle, include_mentions: bool) -> GraphAudit {
     let mut broken_supersessions: Vec<BrokenSupersession> = Vec::new();
 
     let mut push_edge = |src_i: usize, dst_i: usize, kind: &'static str, count_ep: bool| {
-        if src_i == dst_i || b.docs[src_i].is_log || b.docs[dst_i].is_log {
+        if src_i == dst_i
+            || b.docs[src_i].is_log
+            || b.docs[dst_i].is_log
+            || crate::bundle::is_raw_rel(&b.docs[src_i].rel)
+            || crate::bundle::is_raw_rel(&b.docs[dst_i].rel)
+        {
             return;
         }
         let src = b.docs[src_i].rel.clone();
@@ -431,11 +436,11 @@ pub fn audit(b: &Bundle, include_mentions: bool) -> GraphAudit {
     };
 
     for (i, d) in b.docs.iter().enumerate() {
-        if d.is_log {
+        if d.is_log || crate::bundle::is_raw_rel(&d.rel) {
             continue;
         }
         for l in &d.links {
-            if l.ends_with("/log.md") || l == "log.md" {
+            if l.ends_with("/log.md") || l == "log.md" || crate::bundle::is_raw_rel(l) {
                 continue;
             }
             if let Some(&j) = at.get(l.as_str()) {
@@ -485,7 +490,7 @@ pub fn audit(b: &Bundle, include_mentions: bool) -> GraphAudit {
     let mut orphans = Vec::new();
     let mut trust_counts = TrustCounts::default();
     for (i, d) in b.docs.iter().enumerate() {
-        if d.is_log {
+        if d.is_log || crate::bundle::is_raw_rel(&d.rel) {
             continue;
         }
         let expired = !d.is_index

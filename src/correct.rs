@@ -90,7 +90,15 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
     let tmp = parent.join(format!(".{fname}.okf-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, content)?;
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Some(perms) = mode {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -147,10 +155,12 @@ fn max_verified_utc(fm: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     best
 }
 
-/// Update `generated.at` in place (block or inline flow mapping), ensuring the new timestamp is
-/// strictly later than any `verified[].at` at the same second so stale human verification is
-/// invalidated per OKF v0.3 §5.3.
-pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>) -> String {
+pub const DEFAULT_CORRECT_ACTOR: &str = concat!("okf/", env!("CARGO_PKG_VERSION"));
+
+/// Update `generated.by` and `generated.at` in place (block or inline flow mapping), ensuring
+/// the new timestamp is strictly later than any `verified[].at` at the same second so stale human
+/// verification is invalidated per OKF v0.3 §5.2–§5.3.
+pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>, actor: &str) -> String {
     let (bom, Some(fm), body) = split_bom_and_fm(content) else {
         return content.to_string();
     };
@@ -175,18 +185,25 @@ pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>) 
             if val.starts_with('{') && val.ends_with('}') {
                 let inner = val[1..val.len() - 1].trim();
                 let mut parts: Vec<String> = Vec::new();
+                let mut replaced_by = false;
                 let mut replaced_at = false;
                 for piece in inner.split(',') {
                     let p = piece.trim();
                     if p.is_empty() {
                         continue;
                     }
-                    if p.starts_with("at:") {
+                    if p.starts_with("by:") {
+                        parts.push(format!("by: {actor}"));
+                        replaced_by = true;
+                    } else if p.starts_with("at:") {
                         parts.push(format!("at: '{ts_str}'"));
                         replaced_at = true;
                     } else {
                         parts.push(p.to_string());
                     }
+                }
+                if !replaced_by {
+                    parts.insert(0, format!("by: {actor}"));
                 }
                 if !replaced_at {
                     parts.push(format!("at: '{ts_str}'"));
@@ -198,6 +215,7 @@ pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>) 
             if val.is_empty() {
                 out.push(raw_line.to_string());
                 i += 1;
+                let mut replaced_by = false;
                 let mut replaced_at = false;
                 let mut indent = "  ".to_string();
                 while i < lines.len() {
@@ -211,13 +229,19 @@ pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>) 
                     }
                     indent = sub[..leading_ws].to_string();
                     let sub_t = sub.trim_start();
-                    if sub_t.starts_with("at:") {
+                    if sub_t.starts_with("by:") {
+                        out.push(format!("{indent}by: {actor}"));
+                        replaced_by = true;
+                    } else if sub_t.starts_with("at:") {
                         out.push(format!("{indent}at: '{ts_str}'"));
                         replaced_at = true;
                     } else {
                         out.push(sub.to_string());
                     }
                     i += 1;
+                }
+                if !replaced_by {
+                    out.push(format!("{indent}by: {actor}"));
                 }
                 if !replaced_at {
                     out.push(format!("{indent}at: '{ts_str}'"));
@@ -233,7 +257,7 @@ pub fn bump_generated_at(content: &str, now_utc: chrono::DateTime<chrono::Utc>) 
             out.pop();
         }
         out.push("generated:".to_string());
-        out.push(format!("  by: okf-correct/0.5"));
+        out.push(format!("  by: {actor}"));
         out.push(format!("  at: '{ts_str}'"));
     }
     let mut rebuilt = String::from(bom);
@@ -414,25 +438,70 @@ pub struct CorrectOpts {
     pub old_claim: String,
     pub new_claim: String,
     pub source: String,
+    pub by: Option<String>,
     pub apply: bool,
+    pub all_matches: bool,
+    pub plan_out: Option<PathBuf>,
+    pub apply_plan: Option<PathBuf>,
     pub as_json: bool,
 }
 
-fn is_historical(rel: &str, meta: &crate::bundle::Meta) -> bool {
-    let low = rel.to_lowercase();
-    if low == "log.md" || low.ends_with("/log.md") || low.starts_with("results/") || low.starts_with("sources/") {
-        return true;
+fn historical_reason(rel: &str, meta: &crate::bundle::Meta) -> Option<&'static str> {
+    if crate::bundle::is_raw_rel(rel) {
+        return Some("raw");
     }
-    if low.contains("/results/") || low.contains("/sources/") {
-        return true;
+    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
+    if parts.iter().any(|p| p.eq_ignore_ascii_case("archive")) {
+        return Some("archive");
     }
-    if meta.is_superseded() || meta.status.eq_ignore_ascii_case("deprecated") {
-        return true;
+    let leaf = parts.last().copied().unwrap_or(rel);
+    if leaf.eq_ignore_ascii_case("log.md") {
+        return Some("log");
     }
-    matches!(
+    if leaf.eq_ignore_ascii_case("skill-impact.md") {
+        return Some("ledger");
+    }
+    if leaf.eq_ignore_ascii_case("agents.md")
+        || leaf.eq_ignore_ascii_case("claude.md")
+        || leaf.eq_ignore_ascii_case("gemini.md")
+        || leaf.eq_ignore_ascii_case("skill.md")
+    {
+        return Some("instruction");
+    }
+    if parts.iter().any(|p| p.eq_ignore_ascii_case("results")) {
+        return Some("result");
+    }
+    if parts.iter().any(|p| p.eq_ignore_ascii_case("sources")) {
+        return Some("source");
+    }
+    if meta.is_superseded()
+        || meta.status.eq_ignore_ascii_case("deprecated")
+        || meta.status.eq_ignore_ascii_case("archived")
+        || meta.status.eq_ignore_ascii_case("superseded")
+    {
+        return Some("status");
+    }
+    if matches!(
         meta.kind.trim().to_lowercase().as_str(),
         "result" | "source" | "meeting" | "log" | "results" | "sources"
-    )
+    ) {
+        return Some("type");
+    }
+    None
+}
+
+fn is_short_claim(old_claim: &str) -> bool {
+    if old_claim.contains('`') {
+        return false;
+    }
+    let trimmed = old_claim.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
+        return true;
+    }
+    trimmed.split_whitespace().count() == 1
 }
 
 pub(crate) fn relative_link_path(from_rel: &str, to_rel: &str) -> String {
@@ -455,29 +524,118 @@ pub(crate) fn relative_link_path(from_rel: &str, to_rel: &str) -> String {
 }
 
 fn word_boundary_ok(text: &str, start: usize, end: usize) -> bool {
-    let first_alnum = text[start..end].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let last_alnum = text[start..end].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let first_ch = text[start..end].chars().next();
+    let last_ch = text[start..end].chars().next_back();
+    let first_alnum = first_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let last_alnum = last_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let prev_ok = !first_alnum
         || text[..start].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
     let next_ok = !last_alnum
         || text[end..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-    prev_ok && next_ok
+    if !prev_ok || !next_ok {
+        return false;
+    }
+    // Version-number boundary: prevent "1.2" from matching inside "1.2.3".
+    if first_ch.is_some_and(|c| c.is_ascii_digit()) {
+        let before = &text[..start];
+        if before.ends_with('.') && before[..before.len() - 1].chars().next_back().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if last_ch.is_some_and(|c| c.is_ascii_digit()) {
+        let after = &text[end..];
+        if after.starts_with('.') && after[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
-/// Replace `old_claim` in a single prose line, skipping inline code spans and (optionally)
-/// existing markdown links.
-fn replace_on_line(line: &str, old_claim: &str, replacement: &str, skip_links: bool) -> (String, usize) {
-    if old_claim.is_empty() || !line.contains(old_claim) {
-        return (line.to_string(), 0);
+/// Mask CommonMark protected spans across the full body in precedence order:
+/// HTML comments, fenced code blocks (erroring on unclosed fence if `body` holds `old_claim`),
+/// multi-line inline code spans (unless `old_claim` itself contains `` ` ``), 4-space indented
+/// code blocks, and (optionally) markdown links, wikilinks, and autolinks.
+fn replace_in_body(body: &str, old_claim: &str, replacement: &str, skip_links: bool) -> Result<(String, usize)> {
+    if old_claim.is_empty() || !body.contains(old_claim) {
+        return Ok((body.to_string(), 0));
     }
-    let bytes = line.as_bytes();
+    let bytes = body.as_bytes();
     let n = bytes.len();
     let mut protected = vec![false; n];
-    // Protect inline code spans unless the caller explicitly included backticks in `old_claim`.
-    let mut i = 0;
+
+    // 1. HTML comments (<!-- ... -->), across newlines.
+    let mut i = 0usize;
+    while i + 4 <= n {
+        if &bytes[i..i + 4] == b"<!--" {
+            if let Some(rel_end) = body[i + 4..].find("-->") {
+                let end = i + 4 + rel_end + 3;
+                for p in &mut protected[i..end] {
+                    *p = true;
+                }
+                i = end;
+                continue;
+            } else {
+                for p in &mut protected[i..n] {
+                    *p = true;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Fenced code blocks (0-3 leading spaces + ``` or ~~~). Abort on unclosed fence.
+    let mut offset = 0usize;
+    let mut fence: Option<(u8, usize, usize)> = None;
+    for chunk in body.split_inclusive('\n') {
+        let chunk_end = offset + chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if !protected[offset] {
+            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let t = if lead_spaces <= 3 { &line[lead_spaces..] } else { "" };
+            if let Some((fc, flen, start)) = fence {
+                for p in &mut protected[offset..chunk_end] {
+                    *p = true;
+                }
+                if lead_spaces <= 3 {
+                    let run = t.bytes().take_while(|&b| b == fc).count();
+                    if run >= flen && t[run..].trim().is_empty() {
+                        let _ = start;
+                        fence = None;
+                    }
+                }
+            } else if t.starts_with("```") {
+                let run = t.bytes().take_while(|&b| b == b'`').count();
+                if !t[run..].contains('`') {
+                    fence = Some((b'`', run, offset));
+                    for p in &mut protected[offset..chunk_end] {
+                        *p = true;
+                    }
+                }
+            } else if t.starts_with("~~~") {
+                let run = t.bytes().take_while(|&b| b == b'~').count();
+                fence = Some((b'~', run, offset));
+                for p in &mut protected[offset..chunk_end] {
+                    *p = true;
+                }
+            }
+        } else if fence.is_some() {
+            for p in &mut protected[offset..chunk_end] {
+                *p = true;
+            }
+        }
+        offset = chunk_end;
+    }
+    if let Some((_, _, start)) = fence {
+        let line_no = body[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        bail!("unclosed code fence at line {line_no}; aborting sweep");
+    }
+
+    // 3. CommonMark multi-line inline code spans (unless old_claim explicitly contains backticks).
     if !old_claim.contains('`') {
+        i = 0;
         while i < n {
-            if bytes[i] == b'`' {
+            if !protected[i] && bytes[i] == b'`' {
                 let mut ticks = 0;
                 while i + ticks < n && bytes[i + ticks] == b'`' {
                     ticks += 1;
@@ -486,8 +644,10 @@ fn replace_on_line(line: &str, old_claim: &str, replacement: &str, skip_links: b
                 let mut j = i + ticks;
                 let mut closed = false;
                 while j + ticks <= n {
-                    if bytes[j..j + ticks].iter().all(|&b| b == b'`')
+                    if !protected[j]
+                        && bytes[j..j + ticks].iter().all(|&b| b == b'`')
                         && (j + ticks == n || bytes[j + ticks] != b'`')
+                        && (j == 0 || bytes[j - 1] != b'`')
                     {
                         for p in &mut protected[start..j + ticks] {
                             *p = true;
@@ -506,12 +666,48 @@ fn replace_on_line(line: &str, old_claim: &str, replacement: &str, skip_links: b
             }
         }
     }
-    // Optionally protect existing markdown links [...](...) and wikilinks [[...]].
+
+    // 4. 4-space (or tab) indented code blocks following start-of-body, blank line, or code block.
+    offset = 0;
+    let mut prev_blank = true;
+    let mut in_indented = false;
+    for chunk in body.split_inclusive('\n') {
+        let chunk_end = offset + chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if protected[offset] {
+            prev_blank = false;
+            in_indented = false;
+            offset = chunk_end;
+            continue;
+        }
+        let is_blank = line.trim().is_empty();
+        let is_indented = line.starts_with("    ") || line.starts_with('\t');
+        if is_indented && (prev_blank || in_indented) {
+            for p in &mut protected[offset..chunk_end] {
+                *p = true;
+            }
+            in_indented = true;
+            prev_blank = false;
+        } else if is_blank {
+            prev_blank = true;
+            in_indented = false;
+        } else {
+            prev_blank = false;
+            in_indented = false;
+        }
+        offset = chunk_end;
+    }
+
+    // 5. Optional markdown links [...](...), wikilinks [[...]], and <https://...> autolinks.
     if skip_links {
         i = 0;
         while i < n {
+            if protected[i] {
+                i += 1;
+                continue;
+            }
             if bytes[i] == b'[' && i + 1 < n && bytes[i + 1] == b'[' {
-                if let Some(end_rel) = line[i + 2..].find("]]") {
+                if let Some(end_rel) = body[i + 2..].find("]]") {
                     let end = i + 2 + end_rel + 2;
                     for p in &mut protected[i..end] {
                         *p = true;
@@ -520,11 +716,27 @@ fn replace_on_line(line: &str, old_claim: &str, replacement: &str, skip_links: b
                     continue;
                 }
             } else if bytes[i] == b'[' {
-                if let Some(mid_rel) = line[i + 1..].find(']') {
+                if let Some(mid_rel) = body[i + 1..].find(']') {
                     let m = i + 1 + mid_rel;
                     if m + 1 < n && bytes[m + 1] == b'(' {
-                        if let Some(end_rel) = line[m + 2..].find(')') {
+                        if let Some(end_rel) = body[m + 2..].find(')') {
                             let end = m + 2 + end_rel + 1;
+                            if !body[i..end].contains('\n') {
+                                for p in &mut protected[i..end] {
+                                    *p = true;
+                                }
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else if bytes[i] == b'<' {
+                let tail = &body[i + 1..];
+                if tail.starts_with("http://") || tail.starts_with("https://") || tail.starts_with("mailto:") {
+                    if let Some(end_rel) = tail.find('>') {
+                        let end = i + 1 + end_rel + 1;
+                        if !body[i..end].contains([' ', '\n']) {
                             for p in &mut protected[i..end] {
                                 *p = true;
                             }
@@ -538,66 +750,26 @@ fn replace_on_line(line: &str, old_claim: &str, replacement: &str, skip_links: b
         }
     }
 
-    let mut out = String::with_capacity(line.len());
+    let mut out = String::with_capacity(body.len());
     let mut count = 0usize;
     let mut pos = 0usize;
-    while let Some(rel_idx) = line[pos..].find(old_claim) {
+    while let Some(rel_idx) = body[pos..].find(old_claim) {
         let s = pos + rel_idx;
         let e = s + old_claim.len();
         let in_protected = protected[s..e].iter().any(|&p| p);
-        if !in_protected && word_boundary_ok(line, s, e) {
-            out.push_str(&line[pos..s]);
+        if !in_protected && word_boundary_ok(body, s, e) {
+            out.push_str(&body[pos..s]);
             out.push_str(replacement);
             pos = e;
             count += 1;
         } else {
-            out.push_str(&line[pos..s + old_claim.chars().next().map(|c| c.len_utf8()).unwrap_or(1)]);
-            pos = s + old_claim.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            let step = body[s..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&body[pos..s + step]);
+            pos = s + step;
         }
     }
-    out.push_str(&line[pos..]);
-    (out, count)
-}
-
-fn replace_in_body(body: &str, old_claim: &str, replacement: &str, skip_links: bool) -> (String, usize) {
-    let mut out: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    let mut fence: Option<(char, usize)> = None;
-    for chunk in body.split_inclusive('\n') {
-        let (line, nl) = match chunk.strip_suffix("\r\n") {
-            Some(l) => (l, "\r\n"),
-            None => match chunk.strip_suffix('\n') {
-                Some(l) => (l, "\n"),
-                None => (chunk, ""),
-            },
-        };
-        let t = line.trim_start();
-        if let Some((fc, flen)) = fence {
-            let run = t.bytes().take_while(|&b| b == fc as u8).count();
-            if run >= flen && t[run..].trim().is_empty() {
-                fence = None;
-            }
-            out.push(chunk.to_string());
-            continue;
-        }
-        if t.starts_with("```") {
-            let run = t.bytes().take_while(|&b| b == b'`').count();
-            if !t[run..].contains('`') {
-                fence = Some(('`', run));
-                out.push(chunk.to_string());
-                continue;
-            }
-        } else if t.starts_with("~~~") {
-            let run = t.bytes().take_while(|&b| b == b'~').count();
-            fence = Some(('~', run));
-            out.push(chunk.to_string());
-            continue;
-        }
-        let (new_line, n) = replace_on_line(line, old_claim, replacement, skip_links);
-        total += n;
-        out.push(format!("{new_line}{nl}"));
-    }
-    (out.concat(), total)
+    out.push_str(&body[pos..]);
+    Ok((out, count))
 }
 
 fn unified_diff(rel: &str, old_text: &str, new_text: &str) -> String {
@@ -636,21 +808,124 @@ fn normalize_rel(p: &str) -> String {
     parts.join("/")
 }
 
-/// Execute a dry-run or `--apply` tri-state fact sweep. Returns exit code (0 ok, 1 CAS conflict).
+fn apply_plan_file(canon_root: &Path, plan_path: &Path, as_json: bool, out: &mut Vec<u8>) -> Result<i32> {
+    let raw = std::fs::read_to_string(plan_path)?;
+    let plan: serde_json::Value = serde_json::from_str(&raw)?;
+    let fact = plan["fact"].as_str().unwrap_or("");
+    let old_claim = plan["old_claim"].as_str().unwrap_or("");
+    let new_claim = plan["new_claim"].as_str().unwrap_or("");
+    let source_rel = plan["source"].as_str().unwrap_or("");
+    let edits = plan["edits"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid plan file: missing edits array"))?;
+
+    let mut auth_files = Vec::new();
+    let mut rest_files = Vec::new();
+    let mut cas_conflicts = Vec::new();
+    struct PlanEdit {
+        rel: String,
+        path: PathBuf,
+        old_sha256: String,
+        new_text: String,
+        is_authoritative: bool,
+    }
+    let mut loaded: Vec<PlanEdit> = Vec::new();
+    for e in edits {
+        let rel = normalize_rel(e["path"].as_str().unwrap_or(""));
+        let sha = e["old_sha256"].as_str().unwrap_or("").to_string();
+        let new_text = e["new_text"].as_str().unwrap_or("").to_string();
+        let is_auth = e["is_authoritative"].as_bool().unwrap_or(false);
+        if rel.is_empty() || is_reserved_name(&rel) {
+            bail!("invalid plan entry path: {rel:?}");
+        }
+        let path = canon_root.join(&rel);
+        is_safe_inside(canon_root, &path)?;
+        let cur = std::fs::read(&path).unwrap_or_default();
+        if sha256_hex(&cur) != sha {
+            cas_conflicts.push(rel.clone());
+        }
+        if is_auth {
+            auth_files.push(rel.clone());
+        } else {
+            rest_files.push(rel.clone());
+        }
+        loaded.push(PlanEdit { rel, path, old_sha256: sha, new_text, is_authoritative: is_auth });
+    }
+    let mut applied = false;
+    if cas_conflicts.is_empty() && !loaded.is_empty() {
+        for p in &loaded {
+            is_safe_inside(canon_root, &p.path)?;
+            let cur = std::fs::read(&p.path).unwrap_or_default();
+            if sha256_hex(&cur) != p.old_sha256 {
+                cas_conflicts.push(p.rel.clone());
+                break;
+            }
+            atomic_write(&p.path, &p.new_text)?;
+        }
+        if cas_conflicts.is_empty() {
+            let msg = format!(
+                "Fact sweep ({fact}): updated {} authoritative, refactored {} restatement(s) (from plan)",
+                auth_files.len(),
+                rest_files.len()
+            );
+            crate::log::add_entry(canon_root, "Update", &msg)?;
+            applied = true;
+        }
+    }
+    let _ = loaded.iter().any(|p| p.is_authoritative);
+    if as_json {
+        let j = json!({
+            "fact": fact,
+            "stale_claim": old_claim,
+            "replacement": new_claim,
+            "source": source_rel,
+            "dry_run": false,
+            "applied": applied,
+            "from_plan": plan_path,
+            "cas_conflict": !cas_conflicts.is_empty(),
+            "cas_conflicts": cas_conflicts,
+            "authoritative_updated": auth_files,
+            "restatements_refactored": rest_files,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&j)?)?;
+    } else {
+        let mode = if applied { "Applied plan" } else if !cas_conflicts.is_empty() { "Aborted (CAS conflict)" } else { "Nothing to update" };
+        writeln!(out, "{mode}: fact {fact:?} ({old_claim:?} -> {new_claim:?})")?;
+        for c in &cas_conflicts {
+            writeln!(out, "  [conflict] {c} changed on disk before apply")?;
+        }
+    }
+    Ok(if !cas_conflicts.is_empty() { 1 } else { 0 })
+}
+
+/// Execute a dry-run, `--plan`, `--apply-plan`, or `--apply` tri-state fact sweep.
+/// Returns exit code (0 ok, 1 CAS conflict).
 pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
+    let canon_root = std::fs::canonicalize(&opts.bundle_root)?;
+    if let Some(plan_path) = &opts.apply_plan {
+        return apply_plan_file(&canon_root, plan_path, opts.as_json, out);
+    }
     if opts.old_claim.is_empty() {
         bail!("--old must be non-empty");
+    }
+    let actor = opts.by.as_deref().unwrap_or(DEFAULT_CORRECT_ACTOR).trim().to_string();
+    if !valid_actor(&actor) {
+        bail!("invalid --by actor {actor:?}: expected <producer>/<version> or <kind>:<id>");
     }
     let source_rel = normalize_rel(&opts.source);
     if is_reserved_name(&source_rel) {
         bail!("--source cannot be reserved OKF metadata file `{source_rel}`");
     }
-    let canon_root = std::fs::canonicalize(&opts.bundle_root)?;
     let source_path = canon_root.join(&source_rel);
     if !source_path.is_file() {
         bail!("authoritative --source file not found: {}", source_path.display());
     }
     is_safe_inside(&canon_root, &source_path)?;
+    let source_text = std::fs::read_to_string(&source_path)?;
+    let source_doc = crate::bundle::parse_doc_no_links(source_rel.clone(), &source_text);
+    if let Some(reason) = historical_reason(&source_rel, &source_doc.meta) {
+        bail!("refusing historical --source `{source_rel}` (reason: {reason})");
+    }
 
     let mut md_files: Vec<(String, PathBuf)> = Vec::new();
     for entry in WalkDir::new(&canon_root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
@@ -681,6 +956,7 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
     }
     let mut planned: Vec<PlannedWrite> = Vec::new();
     let mut historical_preserved: Vec<String> = Vec::new();
+    let mut historical_reasons: std::collections::BTreeMap<String, &'static str> = std::collections::BTreeMap::new();
 
     for (rel, path) in &md_files {
         let raw_bytes = match std::fs::read(path) {
@@ -690,31 +966,32 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
         let Ok(old_text) = String::from_utf8(raw_bytes.clone()) else { continue };
         let doc = crate::bundle::parse_doc_no_links(rel.clone(), &old_text);
         let (bom, fm_opt, body) = split_bom_and_fm(&old_text);
+        let _ = bom;
 
-        if is_reserved_name(rel) && rel != &source_rel {
-            if is_historical(rel, &doc.meta) && body.contains(&opts.old_claim) {
-                historical_preserved.push(rel.clone());
+        if rel != &source_rel {
+            if let Some(reason) = historical_reason(rel, &doc.meta) {
+                if body.contains(&opts.old_claim) {
+                    historical_preserved.push(rel.clone());
+                    historical_reasons.insert(rel.clone(), reason);
+                }
+                continue;
             }
-            continue;
-        }
-        if is_historical(rel, &doc.meta) && rel != &source_rel {
-            if body.contains(&opts.old_claim) {
-                historical_preserved.push(rel.clone());
+            if is_reserved_name(rel) {
+                continue;
             }
-            continue;
         }
 
         if rel == &source_rel {
-            let (new_body, count) = replace_in_body(&body, &opts.old_claim, &opts.new_claim, false);
+            let (new_body, count) = replace_in_body(&body, &opts.old_claim, &opts.new_claim, false)
+                .map_err(|e| anyhow::anyhow!("{rel}: {e}"))?;
             if count == 0 {
                 continue;
             }
             let prefix_len = old_text.len().saturating_sub(body.len());
             let mut updated = format!("{}{new_body}", &old_text[..prefix_len]);
             if fm_opt.is_some() {
-                updated = bump_generated_at(&updated, now_utc);
+                updated = bump_generated_at(&updated, now_utc, &actor);
             }
-            let _ = bom;
             let diff = unified_diff(rel, &old_text, &updated);
             planned.push(PlannedWrite {
                 rel: rel.clone(),
@@ -727,12 +1004,16 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
         } else {
             let link_target = relative_link_path(rel, &source_rel);
             let link_rep = format!("[{}]({link_target})", opts.new_claim);
-            let (new_body, count) = replace_in_body(&body, &opts.old_claim, &link_rep, true);
+            let (new_body, count) = replace_in_body(&body, &opts.old_claim, &link_rep, true)
+                .map_err(|e| anyhow::anyhow!("{rel}: {e}"))?;
             if count == 0 {
                 continue;
             }
             let prefix_len = old_text.len().saturating_sub(body.len());
-            let updated = format!("{}{new_body}", &old_text[..prefix_len]);
+            let mut updated = format!("{}{new_body}", &old_text[..prefix_len]);
+            if fm_opt.is_some() {
+                updated = bump_generated_at(&updated, now_utc, &actor);
+            }
             let diff = unified_diff(rel, &old_text, &updated);
             planned.push(PlannedWrite {
                 rel: rel.clone(),
@@ -747,6 +1028,36 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
 
     let auth_files: Vec<String> = planned.iter().filter(|p| p.is_authoritative).map(|p| p.rel.clone()).collect();
     let rest_files: Vec<String> = planned.iter().filter(|p| !p.is_authoritative).map(|p| p.rel.clone()).collect();
+    if opts.apply && is_short_claim(&opts.old_claim) && rest_files.len() > 1 && !opts.all_matches {
+        bail!(
+            "refusing --apply for short/numeric claim {:?} affecting {} restatements; pass --all-matches or a more specific phrase",
+            opts.old_claim,
+            rest_files.len()
+        );
+    }
+
+    if let Some(plan_dest) = &opts.plan_out {
+        let plan_json = json!({
+            "schema_version": 1,
+            "bundle": canon_root,
+            "fact": opts.fact,
+            "old_claim": opts.old_claim,
+            "new_claim": opts.new_claim,
+            "source": source_rel,
+            "by": actor,
+            "historical_preserved": historical_preserved,
+            "historical_reasons": historical_reasons,
+            "edits": planned.iter().map(|p| json!({
+                "path": p.rel,
+                "old_sha256": p.sha256,
+                "new_text": p.new_text,
+                "diff": p.diff,
+                "is_authoritative": p.is_authoritative,
+            })).collect::<Vec<_>>(),
+        });
+        atomic_write(plan_dest, &format!("{}\n", serde_json::to_string_pretty(&plan_json)?))?;
+    }
+
     let mut cas_conflicts: Vec<String> = Vec::new();
     let mut applied = false;
 
@@ -760,17 +1071,24 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
         if cas_conflicts.is_empty() {
             for p in &planned {
                 is_safe_inside(&canon_root, &p.path)?;
+                let cur_bytes = std::fs::read(&p.path).unwrap_or_default();
+                if sha256_hex(&cur_bytes) != p.sha256 {
+                    cas_conflicts.push(p.rel.clone());
+                    break;
+                }
                 atomic_write(&p.path, &p.new_text)?;
             }
-            let msg = format!(
-                "Fact sweep ({}): updated {} authoritative, refactored {} restatement(s), preserved {} historical",
-                opts.fact,
-                auth_files.len(),
-                rest_files.len(),
-                historical_preserved.len()
-            );
-            crate::log::add_entry(&canon_root, "Update", &msg)?;
-            applied = true;
+            if cas_conflicts.is_empty() {
+                let msg = format!(
+                    "Fact sweep ({}): updated {} authoritative, refactored {} restatement(s), preserved {} historical",
+                    opts.fact,
+                    auth_files.len(),
+                    rest_files.len(),
+                    historical_preserved.len()
+                );
+                crate::log::add_entry(&canon_root, "Update", &msg)?;
+                applied = true;
+            }
         }
     }
 
@@ -780,13 +1098,16 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
             "stale_claim": opts.old_claim,
             "replacement": opts.new_claim,
             "source": source_rel,
+            "by": actor,
             "dry_run": !opts.apply,
             "applied": applied,
+            "plan": opts.plan_out,
             "cas_conflict": !cas_conflicts.is_empty(),
             "cas_conflicts": cas_conflicts,
             "authoritative_updated": auth_files,
             "restatements_refactored": rest_files,
             "historical_preserved": historical_preserved,
+            "historical_reasons": historical_reasons,
             "diffs": planned.iter().map(|p| json!({"file": p.rel, "diff": p.diff})).collect::<Vec<_>>(),
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&j)?)?;
@@ -801,7 +1122,8 @@ pub fn correct_fact(opts: &CorrectOpts, out: &mut Vec<u8>) -> Result<i32> {
             historical_preserved.len()
         )?;
         for h in &historical_preserved {
-            writeln!(out, "  [preserved] {h}")?;
+            let reason = historical_reasons.get(h).copied().unwrap_or("historical");
+            writeln!(out, "  [preserved: {reason}] {h}")?;
         }
         for p in &planned {
             write!(out, "\n{}", p.diff)?;
@@ -828,7 +1150,7 @@ mod tests {
     #[test]
     fn replace_skips_inline_code_fences_and_links() {
         let body = "Use old_val here.\nKeep `old_val` and [old_val](a.md).\n```\nold_val\n```\nDone old_val.\n";
-        let (out, n) = replace_in_body(body, "old_val", "[new_val](src.md)", true);
+        let (out, n) = replace_in_body(body, "old_val", "[new_val](src.md)", true).unwrap();
         assert_eq!(n, 2);
         assert!(out.contains("Use [new_val](src.md) here."));
         assert!(out.contains("Keep `old_val` and [old_val](a.md)."));
@@ -844,7 +1166,8 @@ mod tests {
             "`profile.ParseAutoAccount`",
             "`profile.ParseAccountSelector`",
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(n, 1);
         assert!(out.contains("Use `profile.ParseAccountSelector` here."));
         assert!(out.contains("Keep prose profile.ParseAutoAccount alone."));
@@ -852,12 +1175,31 @@ mod tests {
     }
 
     #[test]
+    fn replace_protects_multiline_code_comments_indented_and_aborts_unclosed_fence() {
+        let body = "<!-- old_val -->\nSee ``wrapped\nold_val`` ok.\n\n    old_val indented\n\nFix old_val now.\n";
+        let (out, n) = replace_in_body(body, "old_val", "new_val", true).unwrap();
+        assert_eq!(n, 1);
+        assert!(out.contains("<!-- old_val -->"));
+        assert!(out.contains("``wrapped\nold_val``"));
+        assert!(out.contains("    old_val indented"));
+        assert!(out.contains("Fix new_val now."));
+
+        let unclosed = "Text old_val\n```\nunclosed\n";
+        assert!(replace_in_body(unclosed, "old_val", "new_val", true).is_err());
+
+        let (ver, vn) = replace_in_body("Bump 1.2 not 1.2.3 or 0.1.2.", "1.2", "1.3", true).unwrap();
+        assert_eq!(vn, 1);
+        assert_eq!(ver, "Bump 1.3 not 1.2.3 or 0.1.2.");
+    }
+
+    #[test]
     fn bump_generated_at_advances_past_same_second_verification() {
         let doc = "---\ntitle: T\ntype: Concept\ngenerated: { by: a/1, at: '2026-12-01T10:00:00Z' }\nverified:\n  - { by: 'human:sam', at: '2026-12-01T10:00:00Z' }\n---\nBody\n";
         let ts = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
-        let updated = bump_generated_at(doc, ts);
+        let updated = bump_generated_at(doc, ts, DEFAULT_CORRECT_ACTOR);
         let parsed = crate::bundle::parse_doc_no_links("a.md".into(), &updated);
         assert!(parsed.meta.stale_verification, "expected stale_verification=true after bump: {updated}");
         assert_eq!(parsed.meta.trust_tier, crate::bundle::TrustTier::Unverified);
+        assert!(updated.contains(&format!("by: {DEFAULT_CORRECT_ACTOR}")), "{updated}");
     }
 }

@@ -138,7 +138,7 @@ fn scan_bundle(bundle_root: &Path) -> Result<(BTreeMap<PathBuf, Vec<ConceptEntry
             if name.starts_with('.') {
                 return false;
             }
-            if e.depth() == 1 && e.file_type().is_dir() && name.eq_ignore_ascii_case("raw") {
+            if e.file_type().is_dir() && name.eq_ignore_ascii_case("raw") {
                 return false;
             }
             true

@@ -410,7 +410,11 @@ fn format_medium(titles: &[String]) -> String {
 }
 
 fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str, seen: &HashSet<String>) -> Option<String> {
-    let hits = loaded.search(prompt, 10, MAX_SECS_PER_FILE);
+    let hits: Vec<_> = loaded
+        .search(prompt, 10, MAX_SECS_PER_FILE)
+        .into_iter()
+        .filter(|h| !bundle::is_raw_rel(loaded.doc_rel(h.doc)))
+        .collect();
     let top = hits.first()?;
 
     let tok = loaded.tokenizer();
@@ -465,7 +469,7 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
                 } else {
                     String::new()
                 };
-                let snippet = if !snippet.is_empty() && rel.to_ascii_lowercase().starts_with("raw/") {
+                let snippet = if !snippet.is_empty() && bundle::is_raw_rel(rel) {
                     bundle::fence_untrusted(rel, &snippet)
                 } else {
                     snippet
@@ -522,7 +526,11 @@ fn evaluate_cached(bundle_root: &Path, loaded: &cache::LoadedCache, prompt: &str
 }
 
 fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str, seen: &HashSet<String>) -> Option<String> {
-    let hits = idx.search(b, prompt, 10, MAX_SECS_PER_FILE);
+    let hits: Vec<_> = idx
+        .search(b, prompt, 10, MAX_SECS_PER_FILE)
+        .into_iter()
+        .filter(|h| !bundle::is_raw_rel(&b.docs[h.doc].rel))
+        .collect();
     let top = hits.first()?;
 
     let tok = Tokenizer::new();
@@ -571,7 +579,7 @@ fn evaluate_uncached(b: &bundle::Bundle, idx: &Index, prompt: &str, seen: &HashS
                         .map(|s| one_line_snippet(&s.body, 120))
                         .unwrap_or_default()
                 };
-                let snippet = if !snippet.is_empty() && d.rel.to_ascii_lowercase().starts_with("raw/") {
+                let snippet = if !snippet.is_empty() && bundle::is_raw_rel(&d.rel) {
                     bundle::fence_untrusted(&d.rel, &snippet)
                 } else {
                     snippet
@@ -719,7 +727,11 @@ fn evaluate_multi_bundle(
                     return out;
                 };
                 let doc_count = loaded.doc_count();
-                let hits = loaded.search(prompt, 4, 1);
+                let hits: Vec<_> = loaded
+                    .search(prompt, 4, 1)
+                    .into_iter()
+                    .filter(|h| !bundle::is_raw_rel(loaded.doc_rel(h.doc)))
+                    .collect();
                 for h in hits {
                     let rel = loaded.doc_rel(h.doc);
                     let dm = loaded.doc_meta(h.doc);
@@ -739,7 +751,7 @@ fn evaluate_multi_bundle(
                         .map(|s| s.slug.clone())
                         .unwrap_or_default();
                     let snippet = one_line_snippet(&dm.meta.description, 120);
-                    let snippet = if !snippet.is_empty() && rel.to_ascii_lowercase().starts_with("raw/") {
+                    let snippet = if !snippet.is_empty() && bundle::is_raw_rel(rel) {
                         bundle::fence_untrusted(rel, &snippet)
                     } else {
                         snippet
@@ -763,7 +775,11 @@ fn evaluate_multi_bundle(
                 let qs = [prompt.to_string()];
                 let idx = Index::build(&b, false, Some(&qs));
                 let doc_count = b.docs.len();
-                let hits = idx.search(&b, prompt, 4, 1);
+                let hits: Vec<_> = idx
+                    .search(&b, prompt, 4, 1)
+                    .into_iter()
+                    .filter(|h| !bundle::is_raw_rel(&b.docs[h.doc].rel))
+                    .collect();
                 for h in hits {
                     let d = &b.docs[h.doc];
                     let sig = compute_field_signal(
@@ -778,7 +794,7 @@ fn evaluate_multi_bundle(
                     let title = if d.meta.title.is_empty() { &d.rel } else { &d.meta.title };
                     let slug = d.sections.get(h.sec).map(|s| s.slug.clone()).unwrap_or_default();
                     let snippet = one_line_snippet(&d.meta.description, 120);
-                    let snippet = if !snippet.is_empty() && d.rel.to_ascii_lowercase().starts_with("raw/") {
+                    let snippet = if !snippet.is_empty() && bundle::is_raw_rel(&d.rel) {
                         bundle::fence_untrusted(&d.rel, &snippet)
                     } else {
                         snippet

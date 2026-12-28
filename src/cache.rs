@@ -15,18 +15,20 @@
 use crate::bundle::{self, Bundle, DiskFile, Doc, LoadOpts, Meta, Section};
 use crate::graph::{Graph, Role};
 use crate::search::{
-    self, B, EXACT_MATCH_BOOST, Hit, INDEX_PENALTY, K1, META_ONLY_SEC_PENALTY, NAME_BOOST,
+    self, B, DEPRECATED_PENALTY, DOC_COV_BONUS_MAX, EXACT_MATCH_BOOST, Hit, INDEX_PENALTY, K1,
+    META_ONLY_SEC_PENALTY, NAME_BOOST,
     PHRASE_BOOST, PR_ALPHA, SECOND_SECTION_SHARE, SUPERSEDED_PENALTY, Tokenizer,
 };
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"OKFCACH4";
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 const HEADER_LEN: usize = 104;
 const RACY_NS: i128 = 2_000_000_000;
 const SPOT_AUDIT_COUNT: usize = 3;
@@ -1132,11 +1134,12 @@ impl LoadedCache {
         }
         let n = self.header.entry_count as f32;
 
-        let accumulate = |allow_substr: bool| -> (FxHashMap<u32, (f32, f32, bool)>, f32, Vec<(String, Vec<String>)>) {
+        let accumulate = |allow_substr: bool| -> (FxHashMap<u32, (f32, f32, bool)>, FxHashMap<u32, SmallVec<[(u16, f32); 8]>>, f32, Vec<(String, Vec<String>)>) {
             let mut acc: FxHashMap<u32, (f32, f32, bool)> = FxHashMap::default();
+            let mut acc_terms: FxHashMap<u32, SmallVec<[(u16, f32); 8]>> = FxHashMap::default();
             let mut idf_sum = 0.0f32;
             let mut approx: Vec<(String, Vec<String>)> = Vec::new();
-            for t in &terms {
+            for (ti, t) in terms.iter().enumerate() {
                 let wm = spec.weight(t);
                 if let Some((post_off, df)) = self.lookup_term(t) {
                     let df_f = df as f32;
@@ -1157,6 +1160,7 @@ impl LoadedCache {
                         if raw_f > 0.0 {
                             e.2 = true;
                         }
+                        acc_terms.entry(eid).or_default().push((ti as u16, idf));
                     }
                 } else {
                     let fb_idf = ((n + 0.5) / 0.5 + 1.0).ln() * wm;
@@ -1201,19 +1205,20 @@ impl LoadedCache {
                         e.0 += contrib;
                         e.1 += idf_share;
                         e.2 |= own;
+                        acc_terms.entry(eid).or_default().push((ti as u16, idf_share));
                     }
                 }
             }
-            (acc, idf_sum.max(1e-6), approx)
+            (acc, acc_terms, idf_sum.max(1e-6), approx)
         };
 
-        let (mut acc, mut idf_sum, mut approx) = accumulate(false);
+        let (mut acc, mut acc_terms, mut idf_sum, mut approx) = accumulate(false);
         if fuzzy
             && acc.is_empty()
             && !spec.has_filters()
             && terms.iter().any(|t| t.len() >= search::SUBSTR_MIN_LEN && self.lookup_term(t).is_none())
         {
-            (acc, idf_sum, approx) = accumulate(true);
+            (acc, acc_terms, idf_sum, approx) = accumulate(true);
         }
         if spec.has_filters() {
             // Which entries hold each filter token, read from its postings (strict, never fuzzy).
@@ -1253,8 +1258,8 @@ impl LoadedCache {
         }
 
         let needs_raw = spec.needs_raw();
+        let allow_doc_cov = !q.contains('|');
         let phrases = search::extract_phrases(q);
-        let name_alts = search::extract_name_alts(q);
         let q_exact = search::norm_exact(q);
         let q_exact_hash = xxh64(q_exact.as_bytes(), 0xE7A1);
 
@@ -1280,14 +1285,12 @@ impl LoadedCache {
             let rel = self.doc_rel(doc_id);
             let stem = rel.trim_end_matches(".md").to_lowercase();
             let file_stem = stem.rsplit('/').next().unwrap_or("");
-            if !name_alts.is_empty() {
-                let stem_matched = name_alts.iter().any(|a| file_stem == a.as_str());
-                if stem_matched || name_alts.iter().any(|a| stem.split('/').any(|seg| seg == a)) {
-                    mult *= NAME_BOOST;
-                }
-                if stem_matched {
-                    is_stem_or_exact = true;
-                }
+            let (name_boosted, stem_matched) = search::match_name_boost(&self.tok, q, spec, rel);
+            if name_boosted {
+                mult *= NAME_BOOST;
+            }
+            if stem_matched {
+                is_stem_or_exact = true;
             }
             if !sr.is_index && q_exact.len() >= 2 {
                 if sr.title_exact_hash == q_exact_hash || search::norm_exact(file_stem) == q_exact {
@@ -1301,7 +1304,7 @@ impl LoadedCache {
             if sr.is_superseded {
                 mult *= SUPERSEDED_PENALTY;
             } else if sr.is_deprecated {
-                mult *= 0.7;
+                mult *= DEPRECATED_PENALTY;
             }
             if mult != 1.0 {
                 for (_, _, s) in &mut secs {
@@ -1313,7 +1316,11 @@ impl LoadedCache {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(a.0.cmp(&b.0))
             });
-            let base_f = file_score_from_secs(&secs, sr.pagerank);
+            let base_f = if allow_doc_cov && phrases.is_empty() && !needs_raw {
+                file_score_from_secs(&secs, sr.pagerank, &acc_terms, idf_sum)
+            } else {
+                file_score_no_cov(&secs, sr.pagerank)
+            };
             doc_cands.push((doc_id, base_f, is_stem_or_exact, secs));
         }
 
@@ -1429,7 +1436,11 @@ impl LoadedCache {
                     });
                 }
             }
-            let exact_f = file_score_from_secs(&secs, self.stamps[doc_id].pagerank);
+            let exact_f = if allow_doc_cov {
+                file_score_from_secs(&secs, self.stamps[doc_id].pagerank, &acc_terms, idf_sum)
+            } else {
+                file_score_no_cov(&secs, self.stamps[doc_id].pagerank)
+            };
             Some((exact_f, secs))
         };
 
@@ -1440,7 +1451,7 @@ impl LoadedCache {
             let mut have_enough = false;
 
             for (doc_id, base_f, _, secs) in doc_cands {
-                if have_enough && base_f * (PHRASE_BOOST + 0.0001) < cutoff {
+                if have_enough && base_f * (PHRASE_BOOST + 0.0001) * DOC_COV_BONUS_MAX < cutoff {
                     break;
                 }
                 let Some((exact_f, secs)) = hydrate_one(doc_id, secs) else {
@@ -1473,7 +1484,7 @@ impl LoadedCache {
         let mut hydrated_map: FxHashMap<usize, Option<(f32, Vec<(u32, usize, f32)>)>> = FxHashMap::default();
         let mut lex_top: Vec<(usize, f32, bool)> = Vec::new();
         for (doc_id, base_f, is_named, secs) in &doc_cands {
-            if lex_top.len() >= 3 && base_f * (PHRASE_BOOST + 0.0001) < lex_top[2].1 {
+            if lex_top.len() >= 3 && base_f * (PHRASE_BOOST + 0.0001) * DOC_COV_BONUS_MAX < lex_top[2].1 {
                 break;
             }
             let res = hydrate_one(*doc_id, secs.clone());
@@ -1525,7 +1536,7 @@ impl LoadedCache {
                     ranked_cands.push((doc_id, exact_final, true, exact_secs));
                 }
             } else {
-                let ub = ctx.score_doc(self.doc_rel(doc_id), base_f * (PHRASE_BOOST + 0.0001), suppressed);
+                let ub = ctx.score_doc(self.doc_rel(doc_id), base_f * (PHRASE_BOOST + 0.0001) * DOC_COV_BONUS_MAX, suppressed);
                 ranked_cands.push((doc_id, ub, false, secs));
             }
         }
@@ -2255,13 +2266,50 @@ impl LoadedCache {
 }
 
 #[inline]
-fn file_score_from_secs(secs: &[(u32, usize, f32)], pagerank: f32) -> f32 {
+fn file_score_no_cov(secs: &[(u32, usize, f32)], pagerank: f32) -> f32 {
     let mut f = 0.0f32;
     if let Some(s0) = secs.first() {
         f = s0.2;
     }
     if let Some(s1) = secs.get(1) {
         f += SECOND_SECTION_SHARE * s1.2;
+    }
+    f * pagerank.clamp(0.25, 8.0).powf(PR_ALPHA)
+}
+
+#[inline]
+fn file_score_from_secs(
+    secs: &[(u32, usize, f32)],
+    pagerank: f32,
+    acc_terms: &FxHashMap<u32, SmallVec<[(u16, f32); 8]>>,
+    idf_sum: f32,
+) -> f32 {
+    let mut f = 0.0f32;
+    let mut best_idf = 0.0f32;
+    if let Some(s0) = secs.first() {
+        f = s0.2;
+        if let Some(th) = acc_terms.get(&s0.0) {
+            best_idf = th.iter().map(|&(_, idf)| idf).sum();
+        }
+    }
+    if let Some(s1) = secs.get(1) {
+        f += SECOND_SECTION_SHARE * s1.2;
+    }
+    if secs.len() > 1 {
+        let mut union: FxHashMap<u16, f32> = FxHashMap::default();
+        for &(eid, _, _) in secs {
+            if let Some(th) = acc_terms.get(&eid) {
+                for &(ti, idf) in th {
+                    union.entry(ti).and_modify(|cur| *cur = cur.max(idf)).or_insert(idf);
+                }
+            }
+        }
+        let union_idf: f32 = union.values().sum();
+        if union_idf > best_idf {
+            let sec_cov = 0.5 + 0.5 * (best_idf / idf_sum);
+            let doc_cov = 0.5 + 0.5 * (union_idf / idf_sum);
+            f *= (doc_cov / sec_cov).min(DOC_COV_BONUS_MAX);
+        }
     }
     f * pagerank.clamp(0.25, 8.0).powf(PR_ALPHA)
 }

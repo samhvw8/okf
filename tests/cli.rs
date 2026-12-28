@@ -2674,18 +2674,35 @@ fn find_and_prompt_hook_fence_raw_and_explicit_flag() {
     );
     let root = d.path.to_str().unwrap();
 
+    // Default `find` excludes `raw/`; `--include-raw` includes it demoted and fenced.
     let plain = run_okf(&["--bundle", root, "find", "widget"]);
     let ps = String::from_utf8_lossy(&plain.stdout);
     assert!(plain.status.success(), "{ps}");
-    assert!(ps.contains("<untrusted-source path=\"raw/scraped.md\">"), "{ps}");
-    assert!(ps.contains("&lt;script&gt;") || !ps.contains("<script>"), "{ps}");
-    assert!(!ps.contains("<untrusted-source path=\"concepts/guide.md\">"), "{ps}");
+    assert!(!ps.contains("raw/scraped.md"), "default find must exclude raw/: {ps}");
+    assert!(ps.contains("concepts/guide.md"), "{ps}");
 
-    let forced = run_okf(&["--bundle", root, "find", "widget", "--fence-untrusted"]);
+    let with_raw = run_okf(&["--bundle", root, "find", "widget", "--include-raw"]);
+    let wrs = String::from_utf8_lossy(&with_raw.stdout);
+    assert!(with_raw.status.success(), "{wrs}");
+    assert!(wrs.contains("<untrusted-source path=\"raw/scraped.md\">"), "{wrs}");
+    assert!(wrs.contains("&lt;script&gt;") || !wrs.contains("<script>"), "{wrs}");
+    assert!(!wrs.contains("<untrusted-source path=\"concepts/guide.md\">"), "{wrs}");
+
+    let forced = run_okf(&["--bundle", root, "find", "widget", "--include-raw", "--fence-untrusted"]);
     let fs = String::from_utf8_lossy(&forced.stdout);
     assert!(forced.status.success(), "{fs}");
     assert!(fs.contains("<untrusted-source path=\"concepts/guide.md\">"), "{fs}");
     assert!(fs.contains("<untrusted-source path=\"raw/scraped.md\">"), "{fs}");
+
+    // `okf show` auto-fences `raw/` unless `--no-fence` is passed.
+    let shown = run_okf(&["--bundle", root, "show", "raw/scraped.md"]);
+    let ss = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown.status.success(), "{ss}");
+    assert!(ss.contains("<untrusted-source path=\"raw/scraped.md\">"), "{ss}");
+    let unfenced = run_okf(&["--bundle", root, "show", "raw/scraped.md", "--no-fence"]);
+    let us = String::from_utf8_lossy(&unfenced.stdout);
+    assert!(unfenced.status.success(), "{us}");
+    assert!(!us.contains("<untrusted-source"), "{us}");
 }
 
 #[test]
@@ -2994,4 +3011,195 @@ fn index_accepts_bundle_flag_skips_raw_and_encodes_spaces() {
     // Sanitize --strict must pass with 0 violations.
     let san = run_okf(&["sanitize", "--bundle", root, "--strict"]);
     assert!(san.status.success(), "{}{}", String::from_utf8_lossy(&san.stdout), String::from_utf8_lossy(&san.stderr));
+}
+
+#[test]
+fn raw_plane_validate_find_fallback_and_camelcase_stemmer() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\ntitle: RawPlane\ndescription: Test.\n---\n# RawPlane\n");
+    d.write("raw/uncompiled.md", "# Unmodified raw dump\nContains xyzzyonlyraw and </untrusted-source> breakout.\n");
+    d.write(
+        "concepts/bq.md",
+        "---\ntype: Concept\ntitle: BigQuery Guide\ndescription: Warehouse.\nstatus: stable\ntags: [data]\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\n---\n# BigQuery Guide\nTune BigQuery slots and partitions.\n",
+    );
+    d.write(
+        "concepts/other.md",
+        "---\ntype: Concept\ntitle: Other Note\ndescription: Plain.\nstatus: stable\ntags: [misc]\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\n---\n# Other Note\nNo warehouse mentioned here.\n",
+    );
+    let root = d.path.to_str().unwrap();
+
+    // Unmodified raw/*.md without frontmatter passes validate --strict.
+    let v = run_okf(&["validate", root, "--strict"]);
+    assert!(v.status.success(), "{}{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+
+    // Only-raw query prints one fallback line pointing to --include-raw.
+    let fb = run_okf(&["--bundle", root, "find", "xyzzyonlyraw"]);
+    let fbs = String::from_utf8_lossy(&fb.stdout);
+    assert!(fb.status.success() && fbs.contains("found 1 match(es) in raw/") && fbs.contains("--include-raw"), "{fbs}");
+
+    // show raw/ neutralizes breakout closing tag.
+    let sh = run_okf(&["--bundle", root, "show", "raw/uncompiled.md"]);
+    let shs = String::from_utf8_lossy(&sh.stdout);
+    assert!(sh.status.success() && shs.contains("&lt;/untrusted-source"), "{shs}");
+
+    // camelCase stemmer: +bigquery and +BigQuery match the exact same set.
+    let j1: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "find", "--json", "--query", "+bigquery"]).stdout).unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "find", "--json", "--query", "+BigQuery"]).stdout).unwrap();
+    assert_eq!(j1.as_array().unwrap().len(), 1, "{j1}");
+    assert_eq!(j1[0]["path"], j2[0]["path"], "{j1} vs {j2}");
+    assert!(j1[0]["trust_tier"].is_string() && j1[0]["stale"].is_boolean(), "{j1}");
+
+    // -bigquery excludes BigQuery docs.
+    let ex: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "find", "--json", "--query", "guide -bigquery"]).stdout).unwrap();
+    assert!(ex.as_array().unwrap().is_empty(), "expected -bigquery to exclude bq.md: {ex}");
+}
+
+#[test]
+fn correct_hardening_plan_mode_and_dedup_precision() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\ntitle: Hard\ndescription: Test.\n---\n# Hard\n");
+    d.write("log.md", "# Log\n\n## 2026-12-01\n* 09:00 **Init**: start\n");
+    d.write("raw/source.md", "# Raw\nOld limit is 42 requests.\n");
+    d.write(
+        "concepts/Limit.md",
+        "---\ntype: Concept\ntitle: Rate Limit\ndescription: Limits.\nstatus: stable\ntags: [api]\ngenerated: { by: test/1, at: '2026-12-01T10:00:00Z' }\n---\n# Rate Limit\nDefault limit is 42 requests.\n",
+    );
+    d.write(
+        "concepts/a.md",
+        "---\ntype: Concept\ntitle: Alpha\ndescription: Uses limit.\nstatus: stable\ntags: [api]\ngenerated: { by: test/1, at: '2026-12-01T10:00:00Z' }\n---\n# Alpha\nEnforces 42 requests.\n",
+    );
+    d.write(
+        "concepts/b.md",
+        "---\ntype: Concept\ntitle: Beta\ndescription: Also uses limit.\nstatus: stable\ntags: [api]\ngenerated: { by: test/1, at: '2026-12-01T10:00:00Z' }\n---\n# Beta\nCaps at 42 requests.\n",
+    );
+    d.write(
+        "results/2026-12-01-rate-limit.md",
+        "---\ntype: Result\ntitle: Rate Limit\ndescription: Historical result.\nstatus: stable\ntags: [bench]\ngenerated: { by: test/1, at: '2026-12-01T10:00:00Z' }\n---\n# Rate Limit\nMeasured 42 requests.\n",
+    );
+    let root = d.path.to_str().unwrap();
+
+    // Refuse historical/raw --source.
+    assert!(!run_okf(&["--bundle", root, "correct", "--fact", "x", "--old", "42", "--new", "99", "--source", "raw/source.md"]).status.success());
+
+    // Short numeric claim > 1 restatement requires --all-matches on --apply.
+    let refused = run_okf(&["--bundle", root, "correct", "--fact", "x", "--old", "42", "--new", "99", "--source", "concepts/Limit.md", "--apply"]);
+    assert!(!refused.status.success(), "expected short-claim guard to refuse apply");
+
+    // --plan writes immutable plan, newly added file after --plan is untouched on --apply-plan.
+    let plan_path = d.path.join("plan.json");
+    let planned = run_okf(&["--bundle", root, "correct", "--fact", "limit", "--old", "42 requests", "--new", "99 requests", "--source", "concepts/Limit.md", "--plan", plan_path.to_str().unwrap(), "--json"]);
+    assert!(planned.status.success(), "{}", String::from_utf8_lossy(&planned.stderr));
+    let pj: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
+    assert_eq!(pj["historical_reasons"]["raw/source.md"], "raw", "{pj}");
+    assert_eq!(pj["historical_reasons"]["results/2026-12-01-rate-limit.md"], "result", "{pj}");
+
+    d.write("concepts/late.md", "---\ntype: Concept\ntitle: Late\ndescription: Added after plan.\nstatus: stable\ntags: [api]\ngenerated: { by: test/1, at: '2026-12-01T10:00:00Z' }\n---\n# Late\nStill says 42 requests.\n");
+    let applied = run_okf(&["--bundle", root, "correct", "--apply-plan", plan_path.to_str().unwrap(), "--json"]);
+    assert!(applied.status.success(), "{}{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr));
+    assert!(std::fs::read_to_string(d.path.join("concepts/late.md")).unwrap().contains("42 requests"));
+    let lim_after = std::fs::read_to_string(d.path.join("concepts/Limit.md")).unwrap();
+    assert!(lim_after.contains("by: okf/"), "expected updated generated.by: {lim_after}");
+
+    // Dedup skips results/ and raw/.
+    let dd: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "dedup", "--json"]).stdout).unwrap();
+    assert_eq!(dd["count"], 0, "expected dedup to skip results/ and raw/: {dd}");
+}
+
+#[test]
+fn expand_respects_filters_and_stale_drift_follows_epistemic_edges() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\ntitle: Exp\ndescription: Test.\n---\n# Exp\n");
+    d.write(
+        "concepts/seed.md",
+        "---\ntype: Concept\ntitle: Alpha Seed\ndescription: Primary topic.\nstatus: stable\ntags: [t]\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\nx-kc-extends: [newer.md]\n---\n# Alpha Seed\nDetails.\n",
+    );
+    d.write(
+        "concepts/newer.md",
+        "---\ntype: Concept\ntitle: Newer Dep\ndescription: Extended note with forbiddenword.\nstatus: stable\ntags: [t]\ngenerated: { by: test/1, at: '2026-12-05T00:00:00Z' }\n---\n# Newer Dep\nContains forbiddenword.\n",
+    );
+    let root = d.path.to_str().unwrap();
+
+    // --expand with -forbiddenword must NOT pull in newer.md.
+    let exp: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "find", "--expand", "--json", "--query", "alpha -forbiddenword"]).stdout).unwrap();
+    let paths: Vec<&str> = exp["hits"].as_array().unwrap().iter().filter_map(|h| h["path"].as_str()).collect();
+    assert!(paths.contains(&"concepts/seed.md"), "{exp}");
+    assert!(!paths.contains(&"concepts/newer.md"), "expanded hit violated -forbiddenword filter: {exp}");
+    assert!(exp["hits"][0]["trust_tier"].is_string(), "{exp}");
+
+    // stale --drift follows x-kc-extends.
+    let st: serde_json::Value = serde_json::from_slice(&run_okf(&["--bundle", root, "stale", "--drift", "--json"]).stdout).unwrap();
+    let drift_txt = serde_json::to_string(&st).unwrap();
+    assert!(drift_txt.contains("concepts/seed.md") && drift_txt.contains("concepts/newer.md"), "{drift_txt}");
+}
+
+#[test]
+fn expand_and_check_duplicate_exclude_raw_from_seeds_and_matches() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\ntitle: RawGate\ndescription: Test.\n---\n# RawGate\n");
+    d.write(
+        "raw/notes.md",
+        "---\ntype: Source\ntitle: BigQuery Batch Notes\ndescription: Legacy daily batch unpartitioned table.\nstatus: stable\n---\n# BigQuery Batch Notes\nnightly batch append unpartitioned table.\n",
+    );
+    d.write(
+        "concepts/old-table.md",
+        "---\ntype: Concept\ntitle: Legacy Unpartitioned Table\ndescription: Old batch append layout.\nstatus: deprecated\nsuperseded_by: new-table.md\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\n---\n# Legacy Unpartitioned Table\nNightly batch append unpartitioned table.\n",
+    );
+    d.write(
+        "concepts/new-table.md",
+        "---\ntype: Concept\ntitle: Partitioned Table\ndescription: Replacement table layout.\nstatus: stable\ngenerated: { by: test/1, at: '2026-12-05T00:00:00Z' }\n---\n# Partitioned Table\nUse day partitioning.\n",
+    );
+    let root = d.path.to_str().unwrap();
+
+    // --check-duplicate must never return raw/ paths.
+    let dup: serde_json::Value = serde_json::from_slice(
+        &run_okf(&["--bundle", root, "find", "--check-duplicate", "--json", "BigQuery Batch Notes"]).stdout,
+    )
+    .unwrap();
+    assert!(
+        dup["matches"].as_array().unwrap().iter().all(|m| !m["path"].as_str().unwrap_or("").starts_with("raw/")),
+        "check-duplicate leaked raw/: {dup}"
+    );
+
+    // --expand must exclude raw/ from seeds so SUPERSEDES promotes new-table.md above old-table.md.
+    let exp: serde_json::Value = serde_json::from_slice(
+        &run_okf(&["--bundle", root, "find", "--expand", "--json", "-n", "10", "nightly batch append unpartitioned table"]).stdout,
+    )
+    .unwrap();
+    let mut ranked = Vec::new();
+    for h in exp["hits"].as_array().unwrap() {
+        let p = h["path"].as_str().unwrap();
+        assert!(!p.starts_with("raw/"), "expand leaked raw/: {exp}");
+        if !ranked.contains(&p) {
+            ranked.push(p);
+        }
+    }
+    let pos_new = ranked.iter().position(|&p| p == "concepts/new-table.md").expect("missing new-table");
+    let pos_old = ranked.iter().position(|&p| p == "concepts/old-table.md").expect("missing old-table");
+    assert!(pos_new < pos_old, "expected new-table above old-table: {ranked:?}");
+}
+
+#[test]
+fn cache_and_uncached_search_match_with_doc_union_and_custom_query() {
+    let d = tempdir::Dir::new();
+    d.write("index.md", "---\nokf_version: '0.3'\ntitle: Parity\ndescription: Test.\n---\n# Parity\n");
+    d.write(
+        "concepts/split.md",
+        "---\ntype: Concept\ntitle: Split Evidence\ndescription: Alpha topic.\nstatus: stable\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\n---\n# Split Evidence\n## Part One\nMandatory alpha filter.\n## Part Two\nVerified beta pruning with \"exact token phrase\".\n## Excluded\nforbiddenword gamma.\n",
+    );
+    d.write(
+        "concepts/single.md",
+        "---\ntype: Concept\ntitle: Single Hit\ndescription: Alpha note.\nstatus: stable\ngenerated: { by: test/1, at: '2026-12-01T00:00:00Z' }\n---\n# Single Hit\nAlpha filter with \"exact token phrase\".\n",
+    );
+    for expr in [
+        "alpha beta pruning",
+        "alpha +pruning -forbiddenword",
+        "alpha \"exact token phrase\" beta^2",
+        "alpha gamma -forbiddenword",
+        "alpha|beta",
+        "alpha|gamma",
+    ] {
+        let on = okf_env(&d, &["find", "--json", "--query", expr], &[("OKF_CACHE", "on")]);
+        let off = okf_env(&d, &["find", "--json", "--query", expr], &[("OKF_CACHE", "off")]);
+        assert_eq!(on, off, "cache vs uncached mismatch for --query {expr:?}");
+    }
 }

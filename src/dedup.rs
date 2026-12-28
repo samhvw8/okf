@@ -11,9 +11,12 @@
 //! entry.
 
 use crate::bundle::{LoadOpts, TrustTier, load_with, percent_decode, resolve_link};
-use crate::correct::{atomic_write, bump_generated_at, is_reserved_name, is_safe_inside, relative_link_path, sha256_hex};
+use crate::correct::{
+    DEFAULT_CORRECT_ACTOR, atomic_write, bump_generated_at, is_reserved_name, is_safe_inside,
+    relative_link_path, sha256_hex,
+};
 use crate::graph;
-use crate::search::{self, Index};
+use crate::search::Tokenizer;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -26,8 +29,86 @@ pub struct DedupOpts {
     pub bundle_root: PathBuf,
     pub out_manifest: Option<PathBuf>,
     pub apply_manifest: Option<PathBuf>,
-    pub deprecate: bool,
+    pub delete: bool,
+    pub cross_type: bool,
     pub as_json: bool,
+}
+
+fn is_protected_dedup_path(rel: &str) -> bool {
+    if crate::bundle::is_raw_rel(rel) || is_reserved_name(rel) {
+        return true;
+    }
+    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
+    if parts.iter().any(|p| {
+        p.eq_ignore_ascii_case("archive")
+            || p.eq_ignore_ascii_case("results")
+            || p.eq_ignore_ascii_case("sources")
+    }) {
+        return true;
+    }
+    parts
+        .last()
+        .is_some_and(|l| l.eq_ignore_ascii_case("skill-impact.md"))
+}
+
+fn norm_exact(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn doc_title_keys(tok: &Tokenizer, d: &crate::bundle::Doc) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+    let mut exact = BTreeSet::new();
+    let mut title_stems = BTreeSet::new();
+    let mut combined_stems = BTreeSet::new();
+    let stem = d.rel.rsplit('/').next().unwrap_or(&d.rel).trim_end_matches(".md");
+    let title = if d.meta.title.trim().is_empty() { stem } else { d.meta.title.trim() };
+    let e_title = norm_exact(title);
+    if !e_title.is_empty() {
+        exact.insert(e_title);
+    }
+    for t in tok.query_terms(title) {
+        title_stems.insert(t.clone());
+        combined_stems.insert(t);
+    }
+    for a in &d.meta.aliases {
+        let ea = norm_exact(a);
+        if !ea.is_empty() {
+            exact.insert(ea);
+        }
+        for t in tok.query_terms(a) {
+            combined_stems.insert(t);
+        }
+    }
+    (exact, title_stems, combined_stems)
+}
+
+fn symmetric_jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f32;
+    let union = a.union(b).count() as f32;
+    if union == 0.0 { 0.0 } else { inter / union }
+}
+
+fn dropped_unique_lines(keep_text: &str, drop_text: &str) -> Vec<String> {
+    let (_, kbody) = crate::validate::split_frontmatter(keep_text);
+    let (_, dbody) = crate::validate::split_frontmatter(drop_text);
+    let klines: HashSet<&str> = kbody
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    dbody
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !klines.contains(l))
+        .map(|l| l.to_string())
+        .collect()
 }
 
 fn tier_rank(t: TrustTier) -> u8 {
@@ -308,34 +389,53 @@ fn run_scan(opts: &DedupOpts, out: &mut Vec<u8>) -> Result<i32> {
     let b = load_with(&canon_root, LoadOpts { ignore: true, count_ignored: false })?;
     let audit = graph::audit(&b, false);
     let in_deg: HashMap<&str, usize> = audit.nodes.iter().map(|n| (n.rel.as_str(), n.in_degree)).collect();
-    let by_rel: HashMap<&str, &crate::bundle::Doc> = b.docs.iter().map(|d| (d.rel.as_str(), d)).collect();
-    let ix = Index::build(&b, false, None);
+    let tok = Tokenizer::new();
+
+    let candidates: Vec<(usize, &crate::bundle::Doc, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = b
+        .docs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            !d.is_index && !d.is_log && !is_deprecated_or_sup(&d.meta) && !is_protected_dedup_path(&d.rel)
+        })
+        .map(|(i, d)| {
+            let (exact, t_stems, c_stems) = doc_title_keys(&tok, d);
+            (i, d, exact, t_stems, c_stems)
+        })
+        .collect();
 
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     let mut entries: Vec<Value> = Vec::new();
 
-    for d in &b.docs {
-        if d.is_index || d.is_log || is_deprecated_or_sup(&d.meta) || is_reserved_name(&d.rel) {
-            continue;
-        }
-        let query = if !d.meta.title.trim().is_empty() {
-            d.meta.title.as_str()
-        } else {
-            d.rel.rsplit('/').next().unwrap_or(&d.rel).trim_end_matches(".md")
-        };
-        let rep = search::check_duplicate(&b, &ix, query, 5);
-        for m in rep.matches {
-            if m.path == d.rel || is_reserved_name(&m.path) {
+    for ai in 0..candidates.len() {
+        let (_, d, a_exact, a_title, a_comb) = &candidates[ai];
+        let a_kind = d.meta.kind.trim().to_ascii_lowercase();
+        for (_, other, b_exact, b_title, b_comb) in &candidates[ai + 1..] {
+            let exact = !a_exact.is_disjoint(b_exact);
+            let b_kind = other.meta.kind.trim().to_ascii_lowercase();
+            let same_type = a_kind.is_empty() || b_kind.is_empty() || a_kind == b_kind;
+            if !exact && !opts.cross_type && !same_type {
                 continue;
             }
-            let Some(other) = by_rel.get(m.path.as_str()).copied() else { continue };
-            if other.is_index || other.is_log || is_deprecated_or_sup(&other.meta) {
-                continue;
-            }
-            let exact = m.reason.contains("exact");
-            if !exact && m.similarity < 0.55 {
-                continue;
-            }
+            let (sim, reason) = if exact {
+                (1.0f32, "exact normalized title/alias match".to_string())
+            } else {
+                let tj = if a_title.len() >= 2 && b_title.len() >= 2 {
+                    symmetric_jaccard(a_title, b_title)
+                } else {
+                    0.0
+                };
+                let cj = if a_comb.len() >= 2 && b_comb.len() >= 2 {
+                    symmetric_jaccard(a_comb, b_comb)
+                } else {
+                    0.0
+                };
+                let jac = tj.max(cj);
+                if jac < 0.65 {
+                    continue;
+                }
+                (jac, format!("symmetric title/alias Jaccard ({jac:.2} >= 0.65)"))
+            };
             let pair = if d.rel <= other.rel {
                 (d.rel.clone(), other.rel.clone())
             } else {
@@ -354,14 +454,14 @@ fn run_scan(opts: &DedupOpts, out: &mut Vec<u8>) -> Result<i32> {
                     doc.rel.clone(),
                 )
             };
-            let (keep, drop) = if key_of(d) <= key_of(other) { (d, other) } else { (other, d) };
+            let (keep, drop) = if key_of(d) <= key_of(other) { (*d, *other) } else { (*other, *d) };
             let keep_bytes = std::fs::read(canon_root.join(&keep.rel)).unwrap_or_default();
             let drop_bytes = std::fs::read(canon_root.join(&drop.rel)).unwrap_or_default();
             entries.push(json!({
                 "keep": keep.rel,
                 "drop": drop.rel,
-                "similarity": m.similarity,
-                "reason": m.reason,
+                "similarity": (sim * 10_000.0).round() / 10_000.0,
+                "reason": reason,
                 "keep_sha256": sha256_hex(&keep_bytes),
                 "drop_sha256": sha256_hex(&drop_bytes),
                 "approved": false,
@@ -491,10 +591,10 @@ fn run_apply(opts: &DedupOpts, manifest_path: &Path, out: &mut Vec<u8>) -> Resul
             }
         }
         let mut new_keep = merge_frontmatter_metadata(&keep_text, &drop_doc.meta.tags, &dedup_aliases);
-        new_keep = bump_generated_at(&new_keep, now_utc);
-        atomic_write(&keep_canon, &new_keep)?;
+        new_keep = bump_generated_at(&new_keep, now_utc, DEFAULT_CORRECT_ACTOR);
 
-        let mut pair_rewritten = 0usize;
+        // Plan all inbound link rewrites across living notes with per-file SHA-256 CAS.
+        let mut link_writes: Vec<(PathBuf, String, String, String, usize)> = Vec::new();
         for entry in WalkDir::new(&canon_root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
@@ -505,13 +605,17 @@ fn run_apply(opts: &DedupOpts, manifest_path: &Path, out: &mut Vec<u8>) -> Resul
             }
             let Ok(rel_p) = p.strip_prefix(&canon_root) else { continue };
             let rel = rel_p.to_string_lossy().replace('\\', "/");
-            if rel.split('/').any(|s| s.starts_with('.') || s == ".okfcache") || rel == drop_rel {
+            if rel.split('/').any(|s| s.starts_with('.') || s == ".okfcache")
+                || rel == drop_rel
+                || is_protected_dedup_path(&rel)
+            {
                 continue;
             }
             if is_safe_inside(&canon_root, p).is_err() {
                 continue;
             }
-            let Ok(txt) = std::fs::read_to_string(p) else { continue };
+            let Ok(raw_bytes) = std::fs::read(p) else { continue };
+            let Ok(txt) = String::from_utf8(raw_bytes.clone()) else { continue };
             let (bom, rest) = match txt.strip_prefix('\u{feff}') {
                 Some(r) => ("\u{feff}", r),
                 None => ("", txt.as_str()),
@@ -522,25 +626,64 @@ fn run_apply(opts: &DedupOpts, manifest_path: &Path, out: &mut Vec<u8>) -> Resul
             let (new_body, count) = rewrite_links_in_body(&rel, &body, drop_rel, keep_rel);
             if count > 0 {
                 let updated = format!("{}{new_body}", &txt[..prefix_len]);
-                atomic_write(p, &updated)?;
-                pair_rewritten += count;
+                link_writes.push((p.to_path_buf(), rel, sha256_hex(&raw_bytes), updated, count));
             }
+        }
+        // Recheck SHA-256 on keep, drop, and every link-rewrite target before any write.
+        let mut pair_conflict = false;
+        if sha256_hex(&std::fs::read(&keep_canon).unwrap_or_default()) != keep_sha {
+            cas_conflicts.push(format!("{keep_rel} changed on disk before write"));
+            pair_conflict = true;
+        }
+        if sha256_hex(&std::fs::read(&drop_canon).unwrap_or_default()) != drop_sha {
+            cas_conflicts.push(format!("{drop_rel} changed on disk before write"));
+            pair_conflict = true;
+        }
+        for (p, rel, old_sha, _, _) in &link_writes {
+            if sha256_hex(&std::fs::read(p).unwrap_or_default()) != *old_sha {
+                cas_conflicts.push(format!("{rel} changed on disk before link rewrite"));
+                pair_conflict = true;
+            }
+        }
+        if pair_conflict {
+            continue;
+        }
+
+        atomic_write(&keep_canon, &new_keep)?;
+        let mut pair_rewritten = 0usize;
+        for (p, _, old_sha, updated, count) in link_writes {
+            if sha256_hex(&std::fs::read(&p).unwrap_or_default()) != old_sha {
+                cas_conflicts.push(format!("{} changed mid-apply", p.display()));
+                break;
+            }
+            atomic_write(&p, &updated)?;
+            pair_rewritten += count;
         }
         total_rewritten += pair_rewritten;
 
-        if opts.deprecate {
-            let mut dep = mark_deprecated(&drop_text, keep_rel);
-            dep = bump_generated_at(&dep, now_utc);
-            atomic_write(&drop_canon, &dep)?;
+        let do_delete = opts.delete;
+        let unique_lines = if do_delete {
+            dropped_unique_lines(&keep_text, &drop_text)
         } else {
+            Vec::new()
+        };
+        if do_delete {
             std::fs::remove_file(&drop_canon)?;
+        } else {
+            let mut dep = mark_deprecated(&drop_text, keep_rel);
+            dep = bump_generated_at(&dep, now_utc, DEFAULT_CORRECT_ACTOR);
+            atomic_write(&drop_canon, &dep)?;
         }
-        merged.push(json!({
+        let mut row = json!({
             "keep": keep_rel,
             "drop": drop_rel,
-            "action": if opts.deprecate { "deprecated" } else { "removed" },
+            "action": if do_delete { "removed" } else { "deprecated" },
             "rewritten_links": pair_rewritten,
-        }));
+        });
+        if do_delete {
+            row["dropped_unique_lines"] = json!(unique_lines);
+        }
+        merged.push(row);
     }
 
     if !merged.is_empty() {

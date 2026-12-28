@@ -204,7 +204,12 @@ impl Tokenizer {
             if parts.len() > 1 {
                 let joined: String = parts.concat().to_lowercase();
                 if joined.chars().count() > 2 {
-                    if emit_folded && !joined.is_ascii() {
+                    if joined.chars().all(|c| c.is_ascii_alphabetic()) {
+                        let stemmed = self.stem_ascii(&joined);
+                        if stemmed != joined {
+                            out.push(stemmed);
+                        }
+                    } else if emit_folded && !joined.is_ascii() {
                         let fj = fold_diacritics(&joined);
                         if fj != joined && fj.chars().count() > 2 {
                             out.push(fj);
@@ -493,6 +498,9 @@ pub const EXACT_MATCH_BOOST: f32 = 3.0;
 pub const SECOND_SECTION_SHARE: f32 = 0.3;
 pub const INDEX_PENALTY: f32 = 0.5;
 pub const SUPERSEDED_PENALTY: f32 = 0.5;
+pub const DEPRECATED_PENALTY: f32 = 0.7;
+/// Maximum file-level multiplier from matching distinct query terms across multiple surviving sections.
+pub const DOC_COV_BONUS_MAX: f32 = 1.35;
 /// Multiplier for a section that matches query terms ONLY via inherited file metadata
 /// (title/description/tags/path) with zero matches in its own heading or body.
 pub const META_ONLY_SEC_PENALTY: f32 = 0.8;
@@ -582,6 +590,73 @@ pub fn extract_name_alts(q: &str) -> Vec<String> {
         .collect()
 }
 
+/// Decide whether `rel` receives `NAME_BOOST` for query `q`, returning `(boosted, stem_matched)`.
+///
+/// Short `|` alternatives (`<= 3` non-stop words) preserve exact stem and path-segment matching.
+/// Long natural-language alternatives only match multi-word file stems appearing as a whole-word
+/// phrase, or file stems whose tokens are explicitly boosted (`word^N > 1.0`) via `--query`.
+pub fn match_name_boost(tok: &Tokenizer, q: &str, spec: &QuerySpec, rel: &str) -> (bool, bool) {
+    let stem = rel.trim_end_matches(".md").to_lowercase();
+    let file_stem = stem.rsplit('/').next().unwrap_or("");
+    if file_stem.is_empty() {
+        return (false, false);
+    }
+    let file_stem_norm = norm_exact(file_stem);
+    let file_stem_words = file_stem_norm.split_whitespace().count();
+    let mut boosted = false;
+    let mut stem_matched = false;
+    for alt in q.split('|') {
+        let alt_trim = alt.trim();
+        if alt_trim.is_empty() {
+            continue;
+        }
+        let words: Vec<String> = alt_trim
+            .split_whitespace()
+            .map(|a| {
+                crate::bundle::slugify(a.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_'))
+                    .replace('_', "-")
+            })
+            .filter(|a| a.len() >= 3 && !STOP.contains(&a.as_str()))
+            .collect();
+        let alt_slug = crate::bundle::slugify(alt_trim).replace('_', "-");
+        if words.len() <= 4 {
+            let sm = words.iter().any(|a| file_stem == a.as_str())
+                || (alt_slug.len() >= 3 && alt_slug == file_stem);
+            if sm {
+                stem_matched = true;
+                boosted = true;
+            } else if words.iter().any(|a| stem.split('/').any(|seg| seg == a.as_str())) {
+                boosted = true;
+            }
+        } else {
+            if file_stem_words >= 2 {
+                let alt_norm = norm_exact(alt_trim);
+                if !alt_norm.is_empty()
+                    && format!(" {alt_norm} ").contains(&format!(" {file_stem_norm} "))
+                {
+                    stem_matched = true;
+                    boosted = true;
+                }
+            }
+            if !spec.weights.is_empty() {
+                let stem_toks = tok.tokens(file_stem);
+                if !stem_toks.is_empty()
+                    && stem_toks
+                        .iter()
+                        .all(|t| spec.weights.get(t).copied().unwrap_or(1.0) > 1.0)
+                {
+                    stem_matched = true;
+                    boosted = true;
+                }
+            }
+        }
+        if stem_matched {
+            break;
+        }
+    }
+    (boosted, stem_matched)
+}
+
 /// Weight of a word marked with a bare `^` in `okf find --query`.
 pub const QUERY_BOOST: f32 = 2.5;
 /// Largest weight `word^N` accepts.
@@ -594,6 +669,27 @@ pub const QUERY_WEIGHT_MAX: f32 = 100.0;
 /// `word` ranks; `word^3` counts 3 times as much (`word^` uses `QUERY_BOOST`);
 /// `+word` a hit must hold; `-word` a hit must not hold; `"a b"` a hit must hold
 /// literally; `-"a b"` a hit must not hold literally.
+#[derive(Debug, Clone)]
+struct TokenGroup {
+    /// Whole/joined forms (e.g. `["tasklifecycl", "tasklifecycle"]`): any one satisfies the group.
+    alts: Vec<String>,
+    /// Split parts (e.g. `["task", "lifecycl"]`): all must match when no joined form matches.
+    parts: Vec<String>,
+}
+
+impl TokenGroup {
+    fn all_tokens(&self) -> impl Iterator<Item = &str> {
+        self.alts.iter().chain(self.parts.iter()).map(String::as_str)
+    }
+
+    fn holds(&self, has: &impl Fn(&str) -> bool) -> bool {
+        if self.alts.iter().any(|t| has(t)) {
+            return true;
+        }
+        !self.parts.is_empty() && self.parts.iter().all(|t| has(t))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct QuerySpec {
     /// The words that rank, without the syntax: what the scorer, the snippets and the
@@ -602,9 +698,9 @@ pub struct QuerySpec {
     /// Stemmed token to weight; a token not listed weighs 1.0.
     weights: FxHashMap<String, f32>,
     /// Each group is the tokens of one word piece: a hit must hold every group.
-    must: Vec<Vec<String>>,
+    must: Vec<TokenGroup>,
     /// Each excluded word is its pieces: a hit that holds every piece of one is dropped.
-    must_not: Vec<Vec<Vec<String>>>,
+    must_not: Vec<Vec<TokenGroup>>,
     /// Lowercased phrases the hit's text must hold.
     phrases: Vec<String>,
     /// Lowercased phrases the hit's text must not hold.
@@ -613,25 +709,40 @@ pub struct QuerySpec {
     pub filters: Vec<String>,
 }
 
-/// True when an entry holds the word piece these tokens came from: a single token must be
-/// there; a compound (`task-lifecycle`) is there as its joined form or as all of its parts.
-fn holds(toks: &[String], has: &impl Fn(&str) -> bool) -> bool {
-    match toks {
-        [] => false,
-        [t] => has(t),
-        _ if toks.iter().all(|t| t.chars().all(is_cjk_or_hangul)) => toks.iter().all(|t| has(t)),
-        _ => {
-            let joined = toks.iter().max_by_key(|t| t.chars().count()).expect("not empty");
-            has(joined) || toks.iter().filter(|t| *t != joined).all(|t| has(t))
-        }
-    }
-}
-
 /// The token groups of a word, one per piece the tokenizer splits it into (`a.b` is 2 pieces).
-fn word_groups(tok: &Tokenizer, word: &str) -> Vec<Vec<String>> {
+fn word_groups(tok: &Tokenizer, word: &str) -> Vec<TokenGroup> {
     word.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .map(|piece| tok.query_terms(piece))
-        .filter(|g| !g.is_empty())
+        .filter_map(|piece| {
+            let toks = tok.query_terms(piece);
+            if toks.is_empty() {
+                return None;
+            }
+            if toks.len() == 1 {
+                return Some(TokenGroup { alts: toks, parts: Vec::new() });
+            }
+            if toks.iter().all(|t| t.chars().all(is_cjk_or_hangul)) {
+                return Some(TokenGroup { alts: Vec::new(), parts: toks });
+            }
+            // Compound word: extract joined raw + stemmed forms as alternatives, rest as parts.
+            let parts_raw = split_word(piece);
+            if parts_raw.len() > 1 {
+                let joined = parts_raw.concat().to_lowercase();
+                let mut alts = Vec::new();
+                if joined.chars().count() > 2 {
+                    if joined.chars().all(|c| c.is_ascii_alphabetic()) {
+                        let st = tok.stem_ascii(&joined);
+                        if st != joined {
+                            alts.push(st);
+                        }
+                    }
+                    alts.push(joined);
+                }
+                let parts: Vec<String> = toks.into_iter().filter(|t| !alts.contains(t)).collect();
+                Some(TokenGroup { alts, parts })
+            } else {
+                Some(TokenGroup { alts: toks, parts: Vec::new() })
+            }
+        })
         .collect()
 }
 
@@ -733,9 +844,11 @@ impl QuerySpec {
                 continue;
             }
             if let Some(w) = weight {
-                for t in groups.iter().flatten() {
-                    let e = spec.weights.entry(t.clone()).or_insert(w);
-                    *e = e.max(w);
+                for g in &groups {
+                    for t in g.all_tokens() {
+                        let e = spec.weights.entry(t.to_string()).or_insert(w);
+                        *e = e.max(w);
+                    }
                 }
             }
             if quoted {
@@ -767,7 +880,12 @@ impl QuerySpec {
 
     /// Every token a term filter reads, without duplicates.
     pub fn filter_tokens(&self) -> Vec<&str> {
-        let mut v: Vec<&str> = self.must.iter().flatten().chain(self.must_not.iter().flatten().flatten()).map(String::as_str).collect();
+        let mut v: Vec<&str> = self
+            .must
+            .iter()
+            .flat_map(TokenGroup::all_tokens)
+            .chain(self.must_not.iter().flatten().flat_map(TokenGroup::all_tokens))
+            .collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -776,7 +894,7 @@ impl QuerySpec {
     /// The `+word` and `-word` filters (and the words of a required phrase) on one entry;
     /// `has` says if the entry holds a token.
     pub fn passes_terms(&self, has: impl Fn(&str) -> bool) -> bool {
-        self.must.iter().all(|g| holds(g, &has)) && !self.must_not.iter().any(|w| w.iter().all(|g| holds(g, &has)))
+        self.must.iter().all(|g| g.holds(&has)) && !self.must_not.iter().any(|w| w.iter().all(|g| g.holds(&has)))
     }
 
     /// True when a filter reads the entry's text (a phrase).
@@ -1086,15 +1204,17 @@ impl Index {
             (plans, idf_sum.max(1e-6), approx)
         };
 
-        let score_with = |plans: &[TermPlan], idf_sum: f32| -> Vec<Hit> {
+        let score_with = |plans: &[TermPlan], idf_sum: f32| -> (Vec<Hit>, FxHashMap<(usize, usize), SmallVec<[(u16, f32); 8]>>) {
             let mut hits: Vec<Hit> = Vec::new();
+            let mut sec_terms: FxHashMap<(usize, usize), SmallVec<[(u16, f32); 8]>> = FxHashMap::default();
             for e in &self.entries {
                 let mut s = 0.0;
                 let mut matched_idf = 0.0;
                 let mut matched = 0;
                 let mut own_matched = false;
+                let mut terms_hit: SmallVec<[(u16, f32); 8]> = SmallVec::new();
                 let norm = K1 * (1.0 - B + B * e.len / self.avglen);
-                for plan in plans {
+                for (pi, plan) in plans.iter().enumerate() {
                     match plan {
                         TermPlan::Exact { key, idf } => {
                             if let Some(&raw_f) = e.tf.get(key.as_str()) {
@@ -1105,6 +1225,7 @@ impl Index {
                                 s += idf * f * (K1 + 1.0) / (f + norm);
                                 matched_idf += idf;
                                 matched += 1;
+                                terms_hit.push((pi as u16, *idf));
                             }
                         }
                         TermPlan::Oov { cands, .. } => {
@@ -1125,6 +1246,7 @@ impl Index {
                                 s += contrib;
                                 matched_idf += idf_share;
                                 matched += 1;
+                                terms_hit.push((pi as u16, idf_share));
                                 if own {
                                     own_matched = true;
                                 }
@@ -1145,19 +1267,20 @@ impl Index {
                     s *= META_ONLY_SEC_PENALTY;
                 }
                 hits.push(Hit { doc: e.doc, sec: e.sec, score: s });
+                sec_terms.insert((e.doc, e.sec), terms_hit);
             }
-            hits
+            (hits, sec_terms)
         };
 
         let (mut plans, mut idf_sum, mut approx) = build_plans(false);
-        let mut hits = score_with(&plans, idf_sum);
+        let (mut hits, mut sec_terms) = score_with(&plans, idf_sum);
         if fuzzy
             && hits.is_empty()
             && !filtered
             && terms.iter().any(|t| t.len() >= SUBSTR_MIN_LEN && self.resolve_term(t).is_none())
         {
             (plans, idf_sum, approx) = build_plans(true);
-            hits = score_with(&plans, idf_sum);
+            (hits, sec_terms) = score_with(&plans, idf_sum);
         }
         let _ = (&plans, idf_sum);
         if hits.is_empty() {
@@ -1200,11 +1323,6 @@ impl Index {
                 phrases.push(w);
             }
         }
-        let name_alts: Vec<String> = q
-            .split(|c: char| c == '|' || c.is_whitespace())
-            .map(|a| crate::bundle::slugify(a.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')).replace('_', "-"))
-            .filter(|a| a.len() >= 3)
-            .collect();
         let q_exact = norm_exact(q);
         let mut doc_named_or_exact: FxHashMap<usize, bool> = FxHashMap::default();
         for h in &mut hits {
@@ -1224,8 +1342,8 @@ impl Index {
             // The query names this file: its stem or a folder in its path.
             let stem = d.rel.trim_end_matches(".md").to_lowercase();
             let file_stem = stem.rsplit('/').next().unwrap_or("");
-            let stem_matched = name_alts.iter().any(|a| file_stem == a.as_str());
-            if stem_matched || name_alts.iter().any(|a| stem.split('/').any(|seg| seg == a)) {
+            let (name_boosted, stem_matched) = match_name_boost(&self.tok, q, spec, &d.rel);
+            if name_boosted {
                 h.score *= NAME_BOOST;
             }
             if stem_matched {
@@ -1246,17 +1364,38 @@ impl Index {
             if d.meta.is_superseded() {
                 h.score *= SUPERSEDED_PENALTY;
             } else if d.meta.status.eq_ignore_ascii_case("deprecated") {
-                h.score *= 0.7;
+                h.score *= DEPRECATED_PENALTY;
             }
         }
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         let mut fscore: FxHashMap<usize, (f32, usize)> = FxHashMap::default();
+        let mut doc_best_idf: FxHashMap<usize, f32> = FxHashMap::default();
+        let mut doc_union_idf: FxHashMap<usize, FxHashMap<u16, f32>> = FxHashMap::default();
         for h in &hits {
             let e = fscore.entry(h.doc).or_insert((0.0, 0));
             if e.1 == 0 { e.0 = h.score; } else if e.1 == 1 { e.0 += SECOND_SECTION_SHARE * h.score; }
+            if let Some(th) = sec_terms.get(&(h.doc, h.sec)) {
+                if e.1 == 0 {
+                    doc_best_idf.insert(h.doc, th.iter().map(|&(_, idf)| idf).sum());
+                }
+                let u = doc_union_idf.entry(h.doc).or_default();
+                for &(ti, idf) in th {
+                    u.entry(ti).and_modify(|cur| *cur = cur.max(idf)).or_insert(idf);
+                }
+            }
             e.1 += 1;
         }
+        let allow_doc_cov = !q.contains('|');
         for (d, v) in fscore.iter_mut() {
+            if allow_doc_cov {
+                let best_idf = doc_best_idf.get(d).copied().unwrap_or(0.0);
+                let union_idf: f32 = doc_union_idf.get(d).map(|m| m.values().sum()).unwrap_or(0.0);
+                if union_idf > best_idf {
+                    let sec_cov = 0.5 + 0.5 * (best_idf / idf_sum);
+                    let doc_cov = 0.5 + 0.5 * (union_idf / idf_sum);
+                    v.0 *= (doc_cov / sec_cov).min(DOC_COV_BONUS_MAX);
+                }
+            }
             v.0 *= self.graph.rank[*d].clamp(0.25, 8.0).powf(PR_ALPHA);
         }
         if let Some(usage) = UsagePrior::load(&b.root) {
@@ -1579,11 +1718,19 @@ fn epistemic_edge_weight(kind: &str) -> f32 {
     match kind {
         "SUPERSEDES" => 0.85,
         "CONTRADICTS" => 0.48,
-        "CORROBORATES" => 0.35,
-        "EXTENDS" => 0.30,
-        "COMPLEMENTS" => 0.25,
+        "CORROBORATES" => 0.42,
+        "EXTENDS" => 0.38,
+        "COMPLEMENTS" => 0.28,
         _ => 0.10,
     }
+}
+
+fn is_anchor_rel(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "index.md" | "log.md" | "purpose.md" | "readme.md" | "agents.md" | "claude.md" | "gemini.md"
+    )
 }
 
 fn epistemic_priority(kind: &str) -> u8 {
@@ -1602,17 +1749,130 @@ fn epistemic_priority(kind: &str) -> u8 {
 /// Leaves all standard BM25 scoring untouched. Promotes active `SUPERSEDES` replacements
 /// over deprecated traps, surfaces active `CONTRADICTS` guardrails, and returns
 /// deduplicated `EpistemicAlert`s incident to the final hits.
+pub const RAW_PENALTY: f32 = 0.7;
+
+/// Pick the best section index in `doc` for `q_terms` (else the first section with a heading,
+/// avoiding empty preamble section 0 when possible).
+pub fn best_section_for_query(doc: &crate::bundle::Doc, tok: &Tokenizer, q_terms: &[String]) -> usize {
+    if doc.sections.is_empty() {
+        return usize::MAX;
+    }
+    let mut best_idx: Option<(usize, usize)> = None;
+    for (si, s) in doc.sections.iter().enumerate() {
+        let mut hits = 0usize;
+        if !q_terms.is_empty() {
+            let mut text = s.body.clone();
+            if let Some(h) = s.headings.last() {
+                text.push(' ');
+                text.push_str(h);
+            }
+            let st: std::collections::HashSet<String> = tok.query_terms(&text).into_iter().collect();
+            hits = q_terms.iter().filter(|t| st.contains(*t)).count();
+        }
+        if hits > 0 {
+            if best_idx.is_none_or(|(_, bh)| hits > bh) {
+                best_idx = Some((si, hits));
+            }
+        }
+    }
+    if let Some((si, _)) = best_idx {
+        return si;
+    }
+    doc.sections
+        .iter()
+        .position(|s| !s.headings.is_empty())
+        .unwrap_or(0)
+}
+
+/// True when `doc` satisfies every `QuerySpec` required/excluded term and phrase constraint.
+pub fn doc_matches_spec(doc: &crate::bundle::Doc, tok: &Tokenizer, spec: &QuerySpec) -> bool {
+    let mut full = format!(
+        "{} {} {} {} {}",
+        doc.rel,
+        doc.meta.title,
+        doc.meta.description,
+        doc.meta.tags.join(" "),
+        doc.meta.aliases.join(" ")
+    );
+    for s in &doc.sections {
+        if let Some(h) = s.headings.last() {
+            full.push(' ');
+            full.push_str(h);
+        }
+        full.push(' ');
+        full.push_str(&s.body);
+    }
+    let low = full.to_lowercase();
+    let doc_terms: std::collections::HashSet<String> = tok.query_terms(&full).into_iter().collect();
+    spec.passes_terms(|t| doc_terms.contains(t)) && spec.passes_raw(&low)
+}
+
+/// Filter expanded hits by `QuerySpec`, `include_raw`, and pick a meaningful section for
+/// graph-expanded neighbors. Returns `(filtered_hits, skipped_raw_count)`.
+pub fn filter_expanded_hits(
+    b: &Bundle,
+    hits: Vec<ExpandedHit>,
+    query_text: &str,
+    spec: Option<&QuerySpec>,
+    include_raw: bool,
+    limit: usize,
+) -> (Vec<ExpandedHit>, usize) {
+    let tok = Tokenizer::new();
+    let q_terms = tok.query_terms(query_text);
+    let mut out = Vec::new();
+    let mut skipped_raw = 0usize;
+    for mut eh in hits {
+        let d = &b.docs[eh.hit.doc];
+        if !include_raw && crate::bundle::is_raw_rel(&d.rel) {
+            skipped_raw += 1;
+            continue;
+        }
+        if let Some(sp) = spec {
+            if !doc_matches_spec(d, &tok, sp) {
+                continue;
+            }
+        }
+        if eh.graph_expanded {
+            eh.hit.sec = best_section_for_query(d, &tok, &q_terms);
+        }
+        if include_raw && crate::bundle::is_raw_rel(&d.rel) {
+            eh.hit.score *= RAW_PENALTY;
+        }
+        out.push(eh);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    (out, skipped_raw)
+}
+
 pub fn expand_hits_epistemic(
     b: &Bundle,
     base_hits: &[Hit],
     limit: usize,
     per_file: usize,
 ) -> (Vec<ExpandedHit>, Vec<EpistemicAlert>) {
+    expand_hits_epistemic_with_opts(b, base_hits, limit, per_file, false)
+}
+
+pub fn expand_hits_epistemic_with_opts(
+    b: &Bundle,
+    base_hits: &[Hit],
+    limit: usize,
+    per_file: usize,
+    include_raw: bool,
+) -> (Vec<ExpandedHit>, Vec<EpistemicAlert>) {
     if base_hits.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let at: FxHashMap<&str, usize> = b.docs.iter().enumerate().map(|(i, d)| (d.rel.as_str(), i)).collect();
-    let eligible = |i: usize| !b.docs[i].is_index && !b.docs[i].is_log;
+    let eligible = |i: usize| {
+        let d = &b.docs[i];
+        !d.is_index
+            && !d.is_log
+            && !is_anchor_rel(&d.rel)
+            && (include_raw || !crate::bundle::is_raw_rel(&d.rel))
+    };
     let is_dep = |i: usize| {
         let m = &b.docs[i].meta;
         m.is_superseded() || m.status.eq_ignore_ascii_case("deprecated")
@@ -1656,20 +1916,28 @@ pub fn expand_hits_epistemic(
         }
     }
 
-    // Build undirected adjacency list with direction metadata and non-anchor degree.
+    // Build undirected adjacency list with direction metadata and non-anchor degrees.
     let mut adj: Vec<Vec<(usize, &'static str, &'static str)>> = vec![Vec::new(); b.docs.len()];
     let mut degree: Vec<usize> = vec![0; b.docs.len()];
+    let mut typed_degree: Vec<usize> = vec![0; b.docs.len()];
     for (&(src, dst), &kind) in &directed {
         adj[src].push((dst, kind, "outbound"));
         adj[dst].push((src, kind, "inbound"));
         degree[src] += 1;
         degree[dst] += 1;
+        if kind != "LINKS_TO" {
+            typed_degree[src] += 1;
+            typed_degree[dst] += 1;
+        }
     }
 
     // Per-doc base score using the same best + SECOND_SECTION_SHARE rule as BM25 ranking.
     let mut base_doc_score: FxHashMap<usize, (f32, usize)> = FxHashMap::default();
     let mut seed_docs: Vec<(usize, f32)> = Vec::new();
     for h in base_hits {
+        if !include_raw && crate::bundle::is_raw_rel(&b.docs[h.doc].rel) {
+            continue;
+        }
         let entry = base_doc_score.entry(h.doc).or_insert((0.0, 0));
         if entry.1 == 0 {
             entry.0 = h.score;
@@ -1701,20 +1969,21 @@ pub fn expand_hits_epistemic(
             let mut eff_score = seed_score;
             if kind == "SUPERSEDES" {
                 if seed_dep && !nbr_dep {
-                    let pen = if seed_sup { SUPERSEDED_PENALTY } else { 0.7 };
+                    let pen = if seed_sup { SUPERSEDED_PENALTY } else { DEPRECATED_PENALTY };
                     eff_score = seed_score / pen;
                     promoted_supersedes.insert(nbr);
                 } else if nbr_dep {
                     continue;
                 }
             } else if kind == "CONTRADICTS" && seed_dep && !nbr_dep {
-                let pen = if seed_sup { SUPERSEDED_PENALTY } else { 0.7 };
+                let pen = if seed_sup { SUPERSEDED_PENALTY } else { DEPRECATED_PENALTY };
                 eff_score = seed_score / pen;
             }
-            let deg_damp = 1.0 / (2.5 + degree[nbr].max(1) as f32).log2();
+            let deg = if kind == "LINKS_TO" { degree[nbr] } else { typed_degree[nbr] };
+            let deg_damp = 1.0 / (2.5 + deg.max(1) as f32).log2();
             let mut c = eff_score * weight * rank_decay * deg_damp;
             if nbr_dep {
-                let pen = if b.docs[nbr].meta.is_superseded() { SUPERSEDED_PENALTY } else { 0.7 };
+                let pen = if b.docs[nbr].meta.is_superseded() { SUPERSEDED_PENALTY } else { DEPRECATED_PENALTY };
                 c *= pen;
             }
             if c <= 0.0 {
@@ -1902,7 +2171,7 @@ pub fn check_duplicate(b: &Bundle, ix: &Index, candidate: &str, limit: usize) ->
 
     let mut evaluated: Vec<(u8, f32, f32, String, String, String, &'static str)> = Vec::new();
     for d in &b.docs {
-        if d.is_index || d.is_log {
+        if d.is_index || d.is_log || crate::bundle::is_raw_rel(&d.rel) {
             continue;
         }
         let title = d.meta.title.as_str();
@@ -1951,7 +2220,7 @@ pub fn check_duplicate(b: &Bundle, ix: &Index, candidate: &str, limit: usize) ->
             ("exists", 2u8, format!("high title/alias token overlap ({best_sim:.2} >= 0.85)"))
         } else if best_sim >= 0.45 {
             ("probable", 1u8, format!("partial title/alias token overlap ({best_sim:.2} >= 0.45)"))
-        } else if bm25_score > 0.0 && coverage >= 0.60 {
+        } else if cand_leaf.len() >= 2 && bm25_score > 0.0 && coverage >= 0.60 {
             (
                 "probable",
                 1u8,
@@ -1960,7 +2229,8 @@ pub fn check_duplicate(b: &Bundle, ix: &Index, candidate: &str, limit: usize) ->
         } else {
             ("unknown", 0u8, "low token overlap".to_string())
         };
-        let sim_out = if exact { 1.0 } else { (best_sim.max(coverage * 0.85) * 10_000.0).round() / 10_000.0 };
+        let cov_boost = if cand_leaf.len() >= 2 { coverage * 0.85 } else { 0.0 };
+        let sim_out = if exact { 1.0 } else { (best_sim.max(cov_boost) * 10_000.0).round() / 10_000.0 };
         evaluated.push((tier_rank, sim_out, (bm25_score * 10_000.0).round() / 10_000.0, d.rel.clone(), d.meta.title.clone(), reason, tier));
     }
     evaluated.sort_by(|a, b| {
@@ -2032,5 +2302,29 @@ mod fuzzy_i18n_tests {
         assert_eq!(fused[0].1.primary, Some(0.7));
         assert_eq!(fused[0].1.secondary, Some(8.0));
         assert_eq!(fused.len(), 3);
+    }
+
+    #[test]
+    fn match_name_boost_prevents_entity_hijack_but_keeps_short_grep_and_weighted() {
+        let tok = Tokenizer::new();
+        let plain_long = QuerySpec::plain("How do I enforce mandatory partition filters on BigQuery event tables?");
+        assert_eq!(match_name_boost(&tok, &plain_long.text, &plain_long, "wiki/entities/BigQuery.md"), (false, false));
+
+        // Multi-word stem named inside a long sentence still boosts.
+        let named_multi = QuerySpec::plain("What IAM permissions are required by the BigQuery Partition Pruning Check?");
+        assert_eq!(
+            match_name_boost(&tok, &named_multi.text, &named_multi, "wiki/concepts/BigQuery Partition Pruning Check.md"),
+            (true, true)
+        );
+
+        // Short query and multi-alternative grep query keep exact stem boost.
+        let short_q = QuerySpec::plain("BigQuery partition");
+        assert_eq!(match_name_boost(&tok, &short_q.text, &short_q, "wiki/entities/BigQuery.md"), (true, true));
+        let grep_q = QuerySpec::plain("auth|billing|sessions|tokens|bigquery");
+        assert_eq!(match_name_boost(&tok, &grep_q.text, &grep_q, "wiki/entities/BigQuery.md"), (true, true));
+
+        // Explicitly weighted term in --query keeps single-word stem boost even on long queries.
+        let weighted = QuerySpec::parse(&tok, "bigquery^3 how do i enforce mandatory partition filters on event tables").unwrap();
+        assert_eq!(match_name_boost(&tok, &weighted.text, &weighted, "wiki/entities/BigQuery.md"), (true, true));
     }
 }

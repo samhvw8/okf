@@ -93,6 +93,9 @@ enum Cmd {
         /// Wrap all returned snippets in escaped `<untrusted-source>` tags (`raw/` paths are always fenced).
         #[arg(long)]
         fence_untrusted: bool,
+        /// Include uncompiled `raw/` artifacts (demoted 0.7x and fenced as untrusted).
+        #[arg(long)]
+        include_raw: bool,
     },
     /// Install the okf skill and hooks into the agent harnesses on this machine. With ccp:
     /// through ccp. Without: Claude Code as a plugin, opencode, omp and agy as files of okf's
@@ -185,23 +188,35 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Safe tri-state fact sweep: update authoritative concept (bumping generated.at), refactor living restatements into links, and preserve historical records untouched.
+    /// Safe tri-state fact sweep: update authoritative concept (bumping generated.at and generated.by), refactor living restatements into links, and preserve historical records untouched.
     Correct {
         /// Short name of the fact being updated (for the log entry).
-        #[arg(long)]
-        fact: String,
+        #[arg(long, required_unless_present = "apply_plan")]
+        fact: Option<String>,
         /// Stale literal claim to replace.
-        #[arg(long = "old")]
-        stale_claim: String,
+        #[arg(long = "old", required_unless_present = "apply_plan")]
+        stale_claim: Option<String>,
         /// Replacement claim text.
-        #[arg(long = "new")]
-        replacement: String,
+        #[arg(long = "new", required_unless_present = "apply_plan")]
+        replacement: Option<String>,
         /// Bundle-relative path to the authoritative concept.
+        #[arg(long, required_unless_present = "apply_plan")]
+        source: Option<String>,
+        /// Actor string for `generated.by` (default: `okf/<version>`).
         #[arg(long)]
-        source: String,
+        by: Option<String>,
         /// Apply edits atomically with SHA-256 CAS checks and append a log entry (default: dry run).
         #[arg(long)]
         apply: bool,
+        /// Allow `--apply` on short or numeric claims affecting multiple living restatements.
+        #[arg(long)]
+        all_matches: bool,
+        /// Write an immutable JSON correction plan to FILE (for review before `--apply-plan`).
+        #[arg(long, value_name = "FILE")]
+        plan: Option<PathBuf>,
+        /// Apply only the reviewed edits recorded in PLAN JSON (verifying SHA-256 per file).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["apply", "plan"])]
+        apply_plan: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -213,9 +228,15 @@ enum Cmd {
         /// Apply ONLY entries marked `approved: true` in MANIFEST with SHA-256 CAS checks.
         #[arg(long, value_name = "FILE", conflicts_with = "out")]
         apply: Option<PathBuf>,
-        /// With --apply, mark dropped duplicates `status: deprecated` with `superseded_by` instead of removing them.
+        /// With --apply, mark dropped duplicates `status: deprecated` with `superseded_by` (now the default).
         #[arg(long)]
         deprecate: bool,
+        /// With --apply, physically delete dropped duplicates instead of deprecating them (reports dropped unique lines).
+        #[arg(long, conflicts_with = "deprecate")]
+        delete: bool,
+        /// Include non-exact candidate pairs across different concept `type` values.
+        #[arg(long)]
+        cross_type: bool,
         #[arg(long)]
         json: bool,
     },
@@ -255,6 +276,12 @@ enum Cmd {
         target: Vec<String>,
         #[arg(long)]
         all: bool,
+        /// Wrap output in an `<untrusted-source>` boundary (automatic for `raw/` paths).
+        #[arg(long, conflicts_with = "no_fence")]
+        fence_untrusted: bool,
+        /// Disable automatic `<untrusted-source>` fencing on `raw/` paths.
+        #[arg(long)]
+        no_fence: bool,
     },
     /// Links out of a concept and into it.
     Links { path: String },
@@ -546,12 +573,19 @@ fn show_target(bundle_opt: &Option<PathBuf>, target: &str) -> Result<ShowTarget>
 /// `okf show` with one target or several. With several, each target prints under its own
 /// header, in the order given. A target that cannot be shown does not stop the others: its
 /// place holds a "not shown" line with the reason, and the command fails at the end.
-fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &mut Vec<u8>) -> Result<()> {
+fn show_many(
+    bundle_opt: &Option<PathBuf>,
+    targets: &[String],
+    all: bool,
+    fence_untrusted: bool,
+    no_fence: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if let [one] = targets {
         let st = show_target(bundle_opt, one)?;
         let rec_root = st.root.clone();
         let rec_path = st.path.clone();
-        show_one(st, all, false, out)?;
+        show_one(st, all, false, fence_untrusted, no_fence, out)?;
         usage::record_shows(&rec_root, &[rec_path.as_str()]);
         return Ok(());
     }
@@ -562,7 +596,7 @@ fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &
         match show_target(bundle_opt, t).and_then(|st| {
             let rec_root = st.root.clone();
             let rec_path = st.path.clone();
-            show_one(st, all, true, &mut part)?;
+            show_one(st, all, true, fence_untrusted, no_fence, &mut part)?;
             Ok((rec_root, rec_path))
         }) {
             Ok((rec_root, rec_path)) => {
@@ -597,7 +631,18 @@ fn show_many(bundle_opt: &Option<PathBuf>, targets: &[String], all: bool, out: &
 const SHOW_FILE_MAX_LINES: usize = 100;
 const SHOW_FILE_MAX_CHARS: usize = 6000;
 
-fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<()> {
+fn show_one(
+    t: ShowTarget,
+    all: bool,
+    multi: bool,
+    fence_untrusted: bool,
+    no_fence: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let should_fence = (bundle::is_raw_rel(&t.path) && !no_fence) || fence_untrusted;
+    let rel_for_fence = t.path.clone();
+    let mut inner = Vec::new();
+    let out_buf: &mut Vec<u8> = if should_fence { &mut inner } else { out };
     let ShowTarget { root, path, disp, frag, range } = t;
     let text = bundle::read_file(&root, &path)?;
     let d = bundle::parse_doc(path.clone(), &text);
@@ -611,9 +656,9 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
         let to = b.min(n);
         let body = &lines[from - 1..to];
         let chars: usize = body.iter().map(|l| l.len() + 1).sum();
-        writeln!(out, "── {disp} (lines {from}-{to} of {n}, ~{} tok) ──", chars / 4)?;
+        writeln!(out_buf, "── {disp} (lines {from}-{to} of {n}, ~{} tok) ──", chars / 4)?;
         for l in body {
-            writeln!(out, "{l}")?;
+            writeln!(out_buf, "{l}")?;
         }
     } else if let Some(f) = frag {
         let f = bundle::slugify(&f);
@@ -652,10 +697,10 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
         let from = s.start.saturating_sub(1).max(1);
         let body = &lines[from - 1..end.min(lines.len())];
         let chars: usize = body.iter().map(|l| l.len() + 1).sum();
-        writeln!(out, "── {disp}#{} (lines {from}-{end} of {}, ~{} tok) ──", s.slug, lines.len(), chars / 4)?;
+        writeln!(out_buf, "── {disp}#{} (lines {from}-{end} of {}, ~{} tok) ──", s.slug, lines.len(), chars / 4)?;
         if all || (body.len() <= SHOW_MAX_LINES && chars <= SHOW_MAX_CHARS) {
             for l in body {
-                writeln!(out, "{l}")?;
+                writeln!(out_buf, "{l}")?;
             }
         } else {
             // Too big to print whole: the section's own text (capped), then its
@@ -668,7 +713,7 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
                 if printed >= SHOW_MAX_LINES || used + l.len() > SHOW_MAX_CHARS {
                     break;
                 }
-                writeln!(out, "{l}")?;
+                writeln!(out_buf, "{l}")?;
                 used += l.len() + 1;
                 printed += 1;
             }
@@ -676,7 +721,7 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
                 let next_line = from + printed;
                 let rem_chars: usize = own[printed..].iter().map(|l| l.len() + 1).sum();
                 writeln!(
-                    out,
+                    out_buf,
                     "… lines {next_line}-{own_end} of {disp}#{} omitted (~{} tok) — okf show {disp}#{} --all returns them",
                     s.slug,
                     rem_chars / 4,
@@ -684,30 +729,30 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
                 )?;
             }
             if !subs.is_empty() {
-                writeln!(out, "Subsections:")?;
+                writeln!(out_buf, "Subsections:")?;
                 for o in &subs {
                     let n = o.end + 1 - o.start;
                     let c: usize = o.body.len() + o.headings.last().map(|h| h.len()).unwrap_or(0);
                     let indent = "  ".repeat(o.headings.len().saturating_sub(level));
-                    writeln!(out, "{indent}#{}  [{n} lines, ~{} tok]", o.slug, c / 4)?;
+                    writeln!(out_buf, "{indent}#{}  [{n} lines, ~{} tok]", o.slug, c / 4)?;
                 }
             }
-            writeln!(out, "Read one: okf show {disp}#<subsection>   Whole section: okf show {disp}#{} --all", s.slug)?;
+            writeln!(out_buf, "Read one: okf show {disp}#<subsection>   Whole section: okf show {disp}#{} --all", s.slug)?;
         }
     } else if all {
         // One target: the raw file, as before. Several: a header says where each file starts.
         if multi {
-            writeln!(out, "── {disp} ({} lines, ~{} tok) ──", lines.len(), text.len() / 4)?;
+            writeln!(out_buf, "── {disp} ({} lines, ~{} tok) ──", lines.len(), text.len() / 4)?;
         }
-        write!(out, "{text}")?;
+        write!(out_buf, "{text}")?;
     } else if lines.len() <= SHOW_FILE_MAX_LINES && text.len() <= SHOW_FILE_MAX_CHARS {
         // A short file: its outline would cost a second call for almost every reader.
-        writeln!(out, "── {disp}: {} ({} lines, ~{} tok, whole file) ──", d.meta.title, lines.len(), text.len() / 4)?;
-        write!(out, "{text}")?;
+        writeln!(out_buf, "── {disp}: {} ({} lines, ~{} tok, whole file) ──", d.meta.title, lines.len(), text.len() / 4)?;
+        write!(out_buf, "{text}")?;
     } else {
-        writeln!(out, "── {disp}: {} ({} lines, ~{} tok) ──", d.meta.title, lines.len(), text.len() / 4)?;
+        writeln!(out_buf, "── {disp}: {} ({} lines, ~{} tok) ──", d.meta.title, lines.len(), text.len() / 4)?;
         if !d.meta.description.is_empty() {
-            writeln!(out, "{}", d.meta.description)?;
+            writeln!(out_buf, "{}", d.meta.description)?;
         }
         for s in &d.sections {
             if s.headings.is_empty() {
@@ -715,9 +760,14 @@ fn show_one(t: ShowTarget, all: bool, multi: bool, out: &mut Vec<u8>) -> Result<
             }
             let indent = "  ".repeat(s.headings.len().saturating_sub(1));
             let c = s.body.len() + s.headings.last().map(|h| h.len()).unwrap_or(0);
-            writeln!(out, "{indent}#{}  [{} lines, ~{} tok]", s.slug, s.end + 1 - s.start, c / 4)?;
+            writeln!(out_buf, "{indent}#{}  [{} lines, ~{} tok]", s.slug, s.end + 1 - s.start, c / 4)?;
         }
-        writeln!(out, "Read one: okf show {disp}#<section>   Whole file: okf show {disp} --all")?;
+        writeln!(out_buf, "Read one: okf show {disp}#<section>   Whole file: okf show {disp} --all")?;
+    }
+    if should_fence {
+        let rendered = String::from_utf8_lossy(&inner);
+        let fenced = bundle::fence_untrusted_block(&rel_for_fence, &rendered);
+        out.extend_from_slice(fenced.as_bytes());
     }
     Ok(())
 }
@@ -878,13 +928,19 @@ fn hit_line_cached(loaded: &cache::LoadedCache, docs: &mut std::collections::Has
     let size = s.map(|s| s.end + 1 - s.start).unwrap_or(d.lines);
     let tok = s.map(|s| s.body.len() / 4).unwrap_or(d.meta.description.len() / 4);
     let snip = search::snippet_with_tok(loaded.tokenizer(), d, s, q, 150);
-    let snip = if !snip.is_empty() && (fence || d.rel.to_ascii_lowercase().starts_with("raw/")) {
+    let is_raw = bundle::is_raw_rel(&d.rel);
+    let snip = if !snip.is_empty() && (fence || is_raw) {
         bundle::fence_untrusted(&d.rel, &snip)
     } else {
         snip
     };
+    let title = if fence || is_raw {
+        d.meta.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    } else {
+        d.meta.title.clone()
+    };
     let suf = status_suffix(&d.meta);
-    format!("{target}  [{size} lines, ~{tok} tok]  {}{suf}\n    {snip}", d.meta.title)
+    format!("{target}  [{size} lines, ~{tok} tok]  {title}{suf}\n    {snip}")
 }
 
 fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str, fence: bool) -> String {
@@ -897,13 +953,19 @@ fn hit_line(ix: &Index, b: &Bundle, h: &search::Hit, q: &str, fence: bool) -> St
     let size = s.map(|s| s.end + 1 - s.start).unwrap_or(d.lines);
     let tok = s.map(|s| s.body.len() / 4).unwrap_or(d.meta.description.len() / 4);
     let snip = search::snippet(ix, d, s, q, 150);
-    let snip = if !snip.is_empty() && (fence || d.rel.to_ascii_lowercase().starts_with("raw/")) {
+    let is_raw = bundle::is_raw_rel(&d.rel);
+    let snip = if !snip.is_empty() && (fence || is_raw) {
         bundle::fence_untrusted(&d.rel, &snip)
     } else {
         snip
     };
+    let title = if fence || is_raw {
+        d.meta.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    } else {
+        d.meta.title.clone()
+    };
     let suf = status_suffix(&d.meta);
-    format!("{target}  [{size} lines, ~{tok} tok]  {}{suf}\n    {snip}", d.meta.title)
+    format!("{target}  [{size} lines, ~{tok} tok]  {title}{suf}\n    {snip}")
 }
 
 fn main() -> Result<()> {
@@ -1258,7 +1320,7 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             return Ok(());
         }
         Cmd::Keywords { cmd } => return keywords::run(cmd),
-        Cmd::Find { query, expr, limit, context, workspace, all_bundles, log, json, all, expand, check_duplicate, fence_untrusted } => {
+        Cmd::Find { query, expr, limit, context, workspace, all_bundles, log, json, all, expand, check_duplicate, fence_untrusted, include_raw } => {
             if check_duplicate {
                 let root = bundle_root(&cli.bundle)?;
                 let q = query.join(" ");
@@ -1312,13 +1374,26 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                 let b = load_with(&root, opts)?;
                 let ix = Index::build(&b, log, None);
                 let (base_hits, approx) = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit.max(20));
-                let (expanded, alerts) = search::expand_hits_epistemic(&b, &base_hits, limit, 2);
+                let raw_in_base = if include_raw {
+                    0
+                } else {
+                    base_hits.iter().filter(|h| bundle::is_raw_rel(&b.docs[h.doc].rel)).count()
+                };
+                let (raw_expanded, alerts) =
+                    search::expand_hits_epistemic_with_opts(&b, &base_hits, limit.max(20), 2, include_raw);
+                let (expanded, skipped_raw) =
+                    search::filter_expanded_hits(&b, raw_expanded, &q, spec, include_raw, limit);
+                let skipped_raw = skipped_raw.max(raw_in_base);
+                let now_utc = chrono::Utc::now();
                 if json {
                     let hits_json: Vec<_> = expanded
                         .iter()
                         .map(|eh| {
                             let d = &b.docs[eh.hit.doc];
                             let s = d.sections.get(eh.hit.sec);
+                            let stale = !d.meta.is_superseded()
+                                && !d.meta.status.eq_ignore_ascii_case("deprecated")
+                                && bundle::is_stale_after(&d.meta.stale_after, &d.meta.date, now_utc);
                             serde_json::json!({
                                 "path": d.rel,
                                 "section": s.map(|s| s.slug.clone()),
@@ -1331,6 +1406,10 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                                 })).collect::<Vec<_>>(),
                                 "lines": s.map(|s| [s.start, s.end]),
                                 "title": d.meta.title,
+                                "trust_tier": d.meta.trust_tier.as_str(),
+                                "stale": stale,
+                                "status": d.meta.status,
+                                "superseded_by": d.meta.superseded_by,
                             })
                         })
                         .collect();
@@ -1343,8 +1422,12 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         "epistemic_alerts": alerts_json,
                     }))?)?;
                 } else if expanded.is_empty() {
-                    writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
-                    no_match_filters(spec, out)?;
+                    if skipped_raw > 0 {
+                        writeln!(out, "No compiled concept matched; found {skipped_raw} match(es) in raw/ (pass --include-raw to inspect).")?;
+                    } else {
+                        writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
+                        no_match_filters(spec, out)?;
+                    }
                 } else {
                     for eh in &expanded {
                         let line = hit_line(&ix, &b, &eh.hit, &q, fence_untrusted);
@@ -1429,13 +1512,37 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
             let root = bundle_root(&cli.bundle)?;
             let q = queries.join(" ");
             let opts = LoadOpts { ignore: !all, count_ignored: false };
+            let now_utc = chrono::Utc::now();
             if cache::cache_enabled() {
                 let mut loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                let (mut hits, mut approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
+                let fetch_n = limit.max(20);
+                let (mut raw_hits, mut approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, fetch_n);
+                let filter_hits = |lc: &cache::LoadedCache, list: Vec<search::Hit>| -> (Vec<search::Hit>, usize) {
+                    let mut out_h = Vec::new();
+                    let mut skipped = 0usize;
+                    for mut h in list {
+                        let is_raw = bundle::is_raw_rel(lc.doc_rel(h.doc));
+                        if is_raw && !include_raw {
+                            skipped += 1;
+                            continue;
+                        }
+                        if is_raw && include_raw {
+                            h.score *= search::RAW_PENALTY;
+                        }
+                        out_h.push(h);
+                    }
+                    if include_raw {
+                        out_h.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                    }
+                    out_h.truncate(limit);
+                    (out_h, skipped)
+                };
+                let (mut hits, mut skipped_raw) = filter_hits(&loaded, raw_hits);
                 let mut rel = loaded.related(&hits, 3, 3);
                 if !loaded.verify_shown(&hits, &rel) {
                     loaded = cache::LoadedCache::open_or_build(&root, opts, log)?;
-                    (hits, approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, limit);
+                    (raw_hits, approx) = cached_hits(&loaded, &queries, context.as_deref(), spec, fetch_n);
+                    (hits, skipped_raw) = filter_hits(&loaded, raw_hits);
                     rel = loaded.related(&hits, 3, 3);
                 }
                 if json {
@@ -1444,13 +1551,27 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                         .map(|h| {
                             let dm = loaded.doc_meta(h.doc);
                             let s = dm.sections.get(h.sec);
-                            serde_json::json!({"path": loaded.doc_rel(h.doc), "section": s.map(|s| s.slug.clone()), "score": h.score,
-                                "lines": s.map(|s| [s.start, s.end]), "title": dm.meta.title})
+                            let stale = !dm.meta.is_superseded()
+                                && !dm.meta.status.eq_ignore_ascii_case("deprecated")
+                                && bundle::is_stale_after(&dm.meta.stale_after, &dm.meta.date, now_utc);
+                            serde_json::json!({
+                                "path": loaded.doc_rel(h.doc),
+                                "section": s.map(|s| s.slug.clone()),
+                                "score": h.score,
+                                "lines": s.map(|s| [s.start, s.end]),
+                                "title": dm.meta.title,
+                                "trust_tier": dm.meta.trust_tier.as_str(),
+                                "stale": stale,
+                                "status": dm.meta.status,
+                                "superseded_by": dm.meta.superseded_by,
+                            })
                         })
                         .collect();
                     writeln!(out, "{}", serde_json::to_string(&v)?)?;
                 } else if hits.is_empty() {
-                    if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
+                    if skipped_raw > 0 {
+                        writeln!(out, "No compiled concept matched; found {skipped_raw} match(es) in raw/ (pass --include-raw to inspect).")?;
+                    } else if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
                         writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
                         no_match_filters(spec, out)?;
                     }
@@ -1488,20 +1609,51 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                 if !ix.unmatched_words(&q).is_empty() {
                     ix = Index::build(&b, log, None);
                 }
-                let (hits, approx) = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit);
+                let (raw_hits, approx) = index_hits(&ix, &b, &queries, context.as_deref(), spec, limit.max(20));
+                let mut hits = Vec::new();
+                let mut skipped_raw = 0usize;
+                for mut h in raw_hits {
+                    let is_raw = bundle::is_raw_rel(&b.docs[h.doc].rel);
+                    if is_raw && !include_raw {
+                        skipped_raw += 1;
+                        continue;
+                    }
+                    if is_raw && include_raw {
+                        h.score *= search::RAW_PENALTY;
+                    }
+                    hits.push(h);
+                }
+                if include_raw {
+                    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                }
+                hits.truncate(limit);
                 if json {
                     let v: Vec<_> = hits
                         .iter()
                         .map(|h| {
                             let d = &b.docs[h.doc];
                             let s = d.sections.get(h.sec);
-                            serde_json::json!({"path": d.rel, "section": s.map(|s| s.slug.clone()), "score": h.score,
-                                "lines": s.map(|s| [s.start, s.end]), "title": d.meta.title})
+                            let stale = !d.meta.is_superseded()
+                                && !d.meta.status.eq_ignore_ascii_case("deprecated")
+                                && bundle::is_stale_after(&d.meta.stale_after, &d.meta.date, now_utc);
+                            serde_json::json!({
+                                "path": d.rel,
+                                "section": s.map(|s| s.slug.clone()),
+                                "score": h.score,
+                                "lines": s.map(|s| [s.start, s.end]),
+                                "title": d.meta.title,
+                                "trust_tier": d.meta.trust_tier.as_str(),
+                                "stale": stale,
+                                "status": d.meta.status,
+                                "superseded_by": d.meta.superseded_by,
+                            })
                         })
                         .collect();
                     writeln!(out, "{}", serde_json::to_string(&v)?)?;
                 } else if hits.is_empty() {
-                    if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
+                    if skipped_raw > 0 {
+                        writeln!(out, "No compiled concept matched; found {skipped_raw} match(es) in raw/ (pass --include-raw to inspect).")?;
+                    } else if log || !find_log_fallback(&root, opts, &queries, spec, context.as_deref(), limit, out)? {
                         writeln!(out, "No match for {q:?} in {}. Try other words, or: okf wake", root.display())?;
                         no_match_filters(spec, out)?;
                     }
@@ -1532,8 +1684,8 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         }
         _ => {}
     }
-    if let Cmd::Show { target, all } = &cli.cmd {
-        return show_many(&cli.bundle, target, *all, out);
+    if let Cmd::Show { target, all, fence_untrusted, no_fence } = &cli.cmd {
+        return show_many(&cli.bundle, target, *all, *fence_untrusted, *no_fence, out);
     }
     match &cli.cmd {
         Cmd::Install { yes, check, harness, no_ccp, no_stop, force } => {
@@ -1631,14 +1783,18 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
         Cmd::Verify { path, by, json } => {
             correct::verify_note(&root, &path, by.as_deref(), json, out)?;
         }
-        Cmd::Correct { fact, stale_claim, replacement, source, apply, json } => {
+        Cmd::Correct { fact, stale_claim, replacement, source, by, apply, all_matches, plan, apply_plan, json } => {
             let opts = correct::CorrectOpts {
                 bundle_root: root,
-                fact,
-                old_claim: stale_claim,
-                new_claim: replacement,
-                source,
+                fact: fact.unwrap_or_default(),
+                old_claim: stale_claim.unwrap_or_default(),
+                new_claim: replacement.unwrap_or_default(),
+                source: source.unwrap_or_default(),
+                by,
                 apply,
+                all_matches,
+                plan_out: plan,
+                apply_plan,
                 as_json: json,
             };
             let code = correct::correct_fact(&opts, out)?;
@@ -1647,12 +1803,13 @@ fn run(cli: Cli, out: &mut Vec<u8>) -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Cmd::Dedup { out: out_manifest, apply, deprecate, json } => {
+        Cmd::Dedup { out: out_manifest, apply, deprecate: _, delete, cross_type, json } => {
             let opts = dedup::DedupOpts {
                 bundle_root: root,
                 out_manifest,
                 apply_manifest: apply,
-                deprecate,
+                delete,
+                cross_type,
                 as_json: json,
             };
             let code = dedup::run(&opts, out)?;
