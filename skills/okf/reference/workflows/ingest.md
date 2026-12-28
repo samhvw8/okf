@@ -42,4 +42,4 @@ Compile an external document, spec, or article into `raw/`, a source summary in 
    okf sanitize --bundle <bundle> --strict
    ```
 
-4. Fix every validation or sanitization error before reporting done. Note that unmodified `.md` files inside `raw/` without frontmatter trigger an expected §3.2 non-concept warning under `okf validate --strict`.
+4. Fix every validation or sanitization error before reporting done. `okf validate --strict` skips `raw/` during concept checks while still resolving `sources[].resource` links into `raw/`.

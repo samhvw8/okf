@@ -50,5 +50,5 @@ Propose at most 3 high-signal synthesis topics to the user; do **not** auto-gene
 ## Phase 3: Approved repairs
 
 1. Show the exact command(s) for each repair the user approves.
-2. For duplicates: have the user mark specific entries `approved: true` in the manifest, then run `okf dedup --apply <manifest>` *(add `--deprecate` to keep stubs instead of deleting)*.
+2. For duplicates: have the user mark specific entries `approved: true` in the manifest, then run `okf dedup --apply <manifest>` *(deprecates dropped notes by default; pass `--delete` only when deletion is intended, and `--cross-type` during scan only to include different `type` values)*.
 3. Re-run `okf validate <bundle> --strict` after any applied fix.

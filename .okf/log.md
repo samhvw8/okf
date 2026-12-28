@@ -2,6 +2,11 @@
 
 <!-- Newest first, like git log: add a new date section directly below this comment, and a new entry at the top of its date. -->
 
+## 2026-12-28
+* 13:37 **Release**: Release v0.6.1: unified raw/ plane policy, hardened correct/dedup/stale --drift, match_name_boost and filtered non-OR doc-union coverage with 0/12 held-out regressions and 1,720/1,720 cache parity
+* 11:36 **Fix**: Recall & raw-plane parity: excluded raw/ and anchor notes from expand seeds (`expand_hits_epistemic_with_opts`) and `check_duplicate`, aligned opt-in epistemic edge weights with `typed_degree` damping, added `match_name_boost` length-aware gating, and added filtered non-OR doc-union coverage with exact cache parity (starter-vault `--expand` R@1 `64.5% -> 90.3%`, MRR `0.798 -> 0.946`, Dep Win `100.0%`, Fact@3 `100.0%`, 0 raw/ leaks, `1,720/1,720` cache-parity, 0/12 held-out regressions)
+* 00:21 **Fix**: Slice 1 hardening: unified raw/ policy, fenced okf show, validate raw/ skip, correct span masking/generated.by/plan mode, symmetric dedup, stale --drift epistemic edges, expand filter/JSON parity, camelCase stemmer
+
 ## 2026-12-27
 * 07:01 **Release**: Release v0.6.0: graph audit, epistemic expansion, verify/correct/dedup/sanitize/merge-driver, portable links, and 10 adapted skills
 * 00:05 **Fix**: Fix okf index (--bundle, raw/ skip, %20 links), okf correct explicit backticks, and skill playbook drifts from E2E tests

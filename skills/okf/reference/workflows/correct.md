@@ -18,7 +18,7 @@ Replace an outdated factual claim safely across an OKF v0.3 bundle while linking
    okf correct --bundle <bundle> --fact "<short label>" --old "<exact old text>" --new "<new text>" --source <path/to/source.md>
    ```
 
-   `--apply` enforces a SHA-256 CAS guard before writing and aborts if any target changed between preview and apply. Pass `--json` when summarizing many affected files.
+   `--apply` enforces a SHA-256 CAS guard per file before writing and aborts if any target changed between preview and apply. Use `--plan <file.json>` and `--apply-plan <file.json>` to lock the exact reviewed edit set *(and `--by <actor>` to override the default `okf/<version>` actor)*. Short/numeric claims affecting multiple restatements require `--all-matches`. Pass `--json` when summarizing many affected files.
 3. Review all three buckets in the preview:
    - **Authoritative update:** `--source` updates the claim and bumps `generated.at` *(invalidating older `verified:` stamps so a human knows to re-review)*.
    - **Living restatements:** active notes repeating the old claim are refactored into relative links pointing to `--source`.
