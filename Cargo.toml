@@ -1,6 +1,6 @@
 [package]
 name = "okf"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "The okf library and CLI tool for OKF v0.3 bundles: budgeted wake map, ranked section/file BM25 search, .okfcache, v0.3 conformance validation, monorepo config, and agent hooks"
 license = "MIT"

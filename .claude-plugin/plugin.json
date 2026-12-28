@@ -1,6 +1,6 @@
 {
   "name": "okf",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "The okf CLI tool plugin for OKF v0.3 bundles: the okf skill and hooks that point each session at the project's bundle, hint on monorepo child bundles, add matching concepts to a prompt, remind on tool bypasses, and check the bundle before a stop. Needs the okf binary on PATH.",
   "homepage": "https://github.com/samhvw8/okf",
   "repository": "https://github.com/samhvw8/okf",

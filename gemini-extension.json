@@ -1,6 +1,6 @@
 {
   "name": "okf",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Fast OKF v0.3 knowledge bundle search, validation, graph audit, and maintenance skill.",
   "contextFileName": "skills/okf/SKILL.md"
 }
